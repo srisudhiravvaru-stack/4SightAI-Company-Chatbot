@@ -1,0 +1,271 @@
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import { MongoClient } from "mongodb";
+import { GoogleGenAI } from "@google/genai";
+import OpenAI from "openai";
+import { createOrchestrator } from "./orchestrator.js";
+
+dotenv.config();
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+const SUPPORT_EMAIL = process.env.SUPPORT_EMAIL || "support@4sightai.com";
+const MODE = (process.env.ORCHESTRATOR_MODE || "auto").toLowerCase(); // auto | always | off
+// Whole agent run (router excluded). If it takes longer, the plain RAG path answers instead.
+const ORCH_TIMEOUT_MS = Number(process.env.ORCH_TIMEOUT_MS) || 60_000;
+// One model call. Kept short so a stuck model is skipped and another one takes over.
+const MODEL_TIMEOUT_MS = Number(process.env.MODEL_TIMEOUT_MS) || 20_000;
+const DEBUG = process.env.ORCH_DEBUG === "true";
+const EMBED_MODEL = process.env.EMBED_MODEL || "gemini-embedding-001";
+
+// ---------------------------------------------------------------------------
+// LLM clients. Groq and Gemini both expose OpenAI-compatible endpoints,
+// so one SDK covers both providers.
+// ---------------------------------------------------------------------------
+const clients = {};
+if (process.env.GROQ_API_KEY) {
+  clients.groq = new OpenAI({
+    apiKey: process.env.GROQ_API_KEY,
+    baseURL: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
+  });
+}
+if (process.env.GEMINI_API_KEY) {
+  clients.gemini = new OpenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+  });
+}
+
+// Model registry: the planner reads these descriptions when choosing models.
+const ALL_MODELS = {
+  groq_strong: {
+    provider: "groq",
+    id: process.env.GROQ_STRONG_MODEL || "openai/gpt-oss-120b",
+    description:
+      "Strong reasoning, comparisons, recommendations and multi-step answers. Slower than the fast model.",
+  },
+  groq_fast: {
+    provider: "groq",
+    id: process.env.GROQ_FAST_MODEL || "openai/gpt-oss-20b",
+    description: "Very fast. Best for simple lookups, short answers, summaries and formatting.",
+  },
+  gemini_flash: {
+    provider: "gemini",
+    id: process.env.GEMINI_FLASH_MODEL || "gemini-flash-latest",
+    description:
+      "Fast and clear writer with a long context window. Good for summaries and well-structured replies.",
+  },
+};
+const MODELS = Object.fromEntries(
+  Object.entries(ALL_MODELS).filter(([, m]) => clients[m.provider])
+);
+if (!Object.keys(MODELS).length) {
+  throw new Error("Set GROQ_API_KEY and/or GEMINI_API_KEY in .env");
+}
+if (!process.env.GEMINI_API_KEY) {
+  throw new Error("GEMINI_API_KEY is required (it is used for embeddings).");
+}
+const keyOr = (k) => (k in MODELS ? k : Object.keys(MODELS)[0]);
+
+async function callModel(modelKey, system, user, signal) {
+  const spec = MODELS[modelKey];
+  const resp = await clients[spec.provider].chat.completions.create(
+    {
+      model: spec.id,
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+    },
+    // No SDK retries: they can wait out a long Retry-After. A failing model is skipped and
+    // the next model takes over instead (see callWithFallback in orchestrator.js).
+    { signal, timeout: MODEL_TIMEOUT_MS, maxRetries: 0 }
+  );
+  const text = resp.choices?.[0]?.message?.content?.trim();
+  if (!text) throw new Error("empty response");
+  return text;
+}
+
+// Rejects when a promise takes too long (used for calls that have no timeout option).
+function withTimeout(promise, ms, what) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings + MongoDB retrieval (RAG)
+// ---------------------------------------------------------------------------
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+const mongoClient = new MongoClient(process.env.MONGO_URI);
+await mongoClient.connect();
+const collection = mongoClient
+  .db(process.env.DB_NAME)
+  .collection(process.env.COLLECTION_NAME);
+console.log("Connected to Local MongoDB.");
+
+async function embed(text) {
+  const r = await withTimeout(
+    ai.models.embedContent({ model: EMBED_MODEL, contents: text }),
+    MODEL_TIMEOUT_MS,
+    "embedding"
+  );
+  return r.embeddings[0].values; // embeddings is an ARRAY of { values }
+}
+
+function cosineSimilarity(a, b) {
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+async function retrieveDocs(query, k = 3) {
+  const queryVector = await embed(query);
+  const docs = await collection.find({ embedding: { $type: "array" } }).toArray();
+  const scored = docs
+    .map((d) => ({
+      title: d.title,
+      content: d.content,
+      score: cosineSimilarity(queryVector, d.embedding),
+    }))
+    .filter((d) => Number.isFinite(d.score));
+  if (docs.length && !scored.length) {
+    console.warn(
+      "Stored embeddings do not match the current EMBED_MODEL. Re-run ingest.js."
+    );
+  }
+  return scored.sort((a, b) => b.score - a.score).slice(0, k);
+}
+
+const formatContext = (docs) => docs.map((d) => `[${d.title}]: ${d.content}`).join("\n\n");
+
+async function listTopics() {
+  const docs = await collection.find({}, { projection: { title: 1 } }).toArray();
+  return docs.map((d) => d.title).filter(Boolean);
+}
+
+// ---------------------------------------------------------------------------
+// Fast path: the original single-call RAG answer
+// ---------------------------------------------------------------------------
+const SIMPLE_MODEL = keyOr(process.env.SIMPLE_MODEL || "groq_strong");
+
+async function simpleAnswer(message) {
+  const docs = await retrieveDocs(message, 3);
+  const system =
+    `You are the official AI assistant for 4SightAI. Answer the user's question using ONLY the ` +
+    `company knowledge base context below. If the answer is not in the context, politely say ` +
+    `you don't have that information and offer ${SUPPORT_EMAIL}. Reply in plain text, without ` +
+    `markdown symbols.\n\nCompany Knowledge Base:\n${formatContext(docs)}`;
+
+  // Preferred model first, then the others, so one rate-limited model never fails a chat.
+  const order = [SIMPLE_MODEL, ...Object.keys(MODELS).filter((k) => k !== SIMPLE_MODEL)];
+  let lastError;
+  for (const key of order) {
+    try {
+      return await callModel(key, system, message);
+    } catch (err) {
+      lastError = err;
+      console.warn(`[simple] ${key} failed: ${err.message}`);
+    }
+  }
+  throw lastError;
+}
+
+// ---------------------------------------------------------------------------
+// Agent path: router -> planner -> workers (with retrieval) -> synthesizer
+// ---------------------------------------------------------------------------
+const orchestrator = createOrchestrator({
+  models: Object.fromEntries(
+    Object.entries(MODELS).map(([k, m]) => [k, { description: m.description }])
+  ),
+  callModel,
+  retrieve: async (query) => formatContext(await retrieveDocs(query, 3)),
+  listTopics,
+  plannerModel: keyOr(process.env.ORCH_PLANNER_MODEL || "groq_strong"),
+  routerModel: keyOr(process.env.ORCH_ROUTER_MODEL || "groq_fast"),
+  // Optional: set ORCH_SYNTH_MODEL=groq_strong to always write the final reply with that model.
+  synthModel: process.env.ORCH_SYNTH_MODEL,
+  supportEmail: SUPPORT_EMAIL,
+  log: (m) => console.log(`[agent] ${m}`),
+});
+
+app.post("/api/chat", async (req, res) => {
+  const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+  if (!message) return res.status(400).json({ reply: "Please type a message." });
+  if (message.length > 2000) {
+    return res.status(400).json({ reply: "That message is too long. Please shorten it." });
+  }
+
+  const started = Date.now();
+  try {
+    let reply;
+    let mode = "simple";
+    let agent;
+
+    const useAgent =
+      MODE === "always" ||
+      (MODE === "auto" && (await orchestrator.shouldOrchestrate(message)));
+
+    if (useAgent) {
+      try {
+        agent = await orchestrator.answer(message, AbortSignal.timeout(ORCH_TIMEOUT_MS));
+        reply = agent.reply;
+        mode = "agent";
+      } catch (err) {
+        console.warn(`[agent] failed, falling back to simple RAG: ${err.message}`);
+      }
+    }
+    if (!reply) reply = await simpleAnswer(message);
+
+    const meta = {
+      mode,
+      ms: Date.now() - started,
+      ...(DEBUG && agent
+        ? {
+            primary_model: agent.plan.primary_model,
+            steps: agent.results.map((r) => ({
+              id: r.id,
+              title: r.title,
+              assigned: r.assigned_model,
+              used: r.model_used,
+              ms: r.ms,
+            })),
+          }
+        : {}),
+    };
+    console.log(`Chat answered via ${meta.mode} in ${meta.ms} ms`);
+    return res.json({ reply, ...(DEBUG ? { meta } : {}) });
+  } catch (error) {
+    console.error("Chat error:", error.message);
+    return res.status(500).json({
+      reply: "Sorry, I encountered an error communicating with the 4SightAI assistant.",
+    });
+  }
+});
+
+app.listen(process.env.PORT || 5000, () => {
+  console.log(`Backend running on http://localhost:${process.env.PORT || 5000}`);
+  console.log(
+    `Orchestrator mode: ${MODE}; models: ${Object.entries(MODELS)
+      .map(([k, m]) => `${k}=${m.id}`)
+      .join(", ")}`
+  );
+  console.log(
+    `Timeouts: ${MODEL_TIMEOUT_MS} ms per model call, ${ORCH_TIMEOUT_MS} ms per agent run` +
+      (process.env.ORCH_SYNTH_MODEL ? `; final reply written by ${process.env.ORCH_SYNTH_MODEL}` : "")
+  );
+});

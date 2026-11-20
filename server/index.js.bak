@@ -1,0 +1,96 @@
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import { MongoClient } from "mongodb";
+import { GoogleGenAI } from "@google/genai";
+import OpenAI from "openai";
+
+dotenv.config();
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// 1. Llama client (via Groq's OpenAI-compatible endpoint)
+const llamaClient = new OpenAI({
+  apiKey: process.env.GROQ_API_KEY,
+  baseURL: "https://groq.com",
+});
+
+// 2. Gemini client (kept only for vector embeddings in RAG)
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+// 3. Local MongoDB connection
+const mongoClient = new MongoClient(process.env.MONGO_URI);
+await mongoClient.connect();
+const collection = mongoClient
+  .db(process.env.DB_NAME)
+  .collection(process.env.COLLECTION_NAME);
+console.log("Connected to Local MongoDB.");
+
+function cosineSimilarity(vecA, vecB) {
+  let dotProduct = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i++) {
+    dotProduct += vecA[i] * vecB[i];
+    normA += vecA[i] * vecA[i];
+    normB += vecB[i] * vecB[i];
+  }
+  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+app.post("/api/chat", async (req, res) => {
+  const { message } = req.body;
+
+  try {
+    // Step A: Embed the user's question and retrieve top 3 docs from MongoDB
+    const queryEmbed = await ai.models.embedContent({
+      model: "text-embedding-004",
+      contents: message,
+    });
+    const queryVector = queryEmbed.embeddings.values;
+
+    const allDocs = await collection.find({}).toArray();
+    const topDocs = allDocs
+      .filter((doc) => Array.isArray(doc.embedding))
+      .map((doc) => ({
+        title: doc.title,
+        content: doc.content,
+        score: cosineSimilarity(queryVector, doc.embedding),
+      }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3);
+
+    const retrievedContext = topDocs
+      .map((d) => `[${d.title}]: ${d.content}`)
+      .join("\n\n");
+
+    // Step B: Send context + question to Llama 3.3
+    const completion = await llamaClient.chat.completions.create({
+      model: "llama-3.3-70b-versatile",
+      messages: [
+        {
+          role: "system",
+          content: `You are the official AI assistant for 4SightAI. Answer the user's question using ONLY the company knowledge base context below. If the answer is not in the context, politely say you don't have that information and offer support@4sightai.com.\n\nCompany Knowledge Base:\n${retrievedContext}`,
+        },
+        {
+          role: "user",
+          content: message,
+        },
+      ],
+      temperature: 0.3,
+    });
+
+    const reply = completion.choices[0]?.message?.content;
+    return res.json({ reply });
+  } catch (error) {
+    console.error("Llama RAG Error:", error.message);
+    return res.status(500).json({
+      reply: "Sorry, I encountered an error communicating with the 4SightAI Llama engine.",
+    });
+  }
+});
+
+app.listen(process.env.PORT || 5000, () => {
+  console.log(`Backend running on http://localhost:${process.env.PORT || 5000}`);
+});

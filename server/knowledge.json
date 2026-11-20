@@ -1,0 +1,112 @@
+[
+  {
+    "title": "About 4SightAI",
+    "category": "company",
+    "content": "4SightAI is an AI solutions company that builds custom enterprise chatbots, workflow automation and predictive analytics. It is headquartered in India and has a remote-first team of about 60 people serving customers in retail, healthcare, finance and education."
+  },
+  {
+    "title": "Contact and Support Hours",
+    "category": "support",
+    "content": "You can reach 4SightAI support at support@4sightai.com. Office hours are Monday to Friday, 9 AM to 6 PM IST. Messages sent outside office hours are answered on the next working day."
+  },
+  {
+    "title": "Services Overview",
+    "category": "services",
+    "content": "4SightAI offers four core services: custom AI chatbots, workflow automation, predictive analytics, and RAG knowledge base integration. AI consulting and SaaS deployment plans are available for all of them."
+  },
+  {
+    "title": "Custom AI Chatbots",
+    "category": "services",
+    "content": "We design chatbots trained on your own company knowledge so they answer customer and employee questions accurately. Chatbots can be added to a website widget, WhatsApp Business, Slack or Microsoft Teams, and can hand over to a human agent when needed."
+  },
+  {
+    "title": "Workflow Automation",
+    "category": "services",
+    "content": "We automate repetitive business processes such as ticket routing, invoice data entry, lead qualification and approval workflows. Typical customers save 10 to 20 staff hours per week after automation goes live."
+  },
+  {
+    "title": "Predictive Analytics",
+    "category": "services",
+    "content": "Our predictive analytics service forecasts demand, customer churn and sales pipeline outcomes using your historical data. Results are delivered through dashboards and weekly email reports. At least 12 months of historical data is recommended."
+  },
+  {
+    "title": "RAG Knowledge Base Integration",
+    "category": "services",
+    "content": "RAG (retrieval-augmented generation) lets a chatbot answer from your own documents such as PDFs, help-centre articles and policies. Answers are grounded in your content, and the bot says so when it does not know the answer. Documents can be re-indexed automatically every night."
+  },
+  {
+    "title": "Starter Plan Pricing",
+    "category": "pricing",
+    "content": "The Starter plan costs INR 14,999 per month. It includes 1 chatbot, up to 5,000 conversations per month, 1 integration and email support. Extra conversations are charged at INR 2 each."
+  },
+  {
+    "title": "Growth Plan Pricing",
+    "category": "pricing",
+    "content": "The Growth plan costs INR 49,999 per month. It includes up to 3 chatbots, 25,000 conversations per month, 5 integrations, workflow automation for 2 processes, and priority chat support. Extra conversations are charged at INR 1.5 each."
+  },
+  {
+    "title": "Enterprise Plan Pricing",
+    "category": "pricing",
+    "content": "The Enterprise plan is priced by custom quote. It includes unlimited chatbots, single sign-on (SSO), a dedicated customer success manager, a 99.9 percent uptime SLA and an optional on-premise deployment. Email support@4sightai.com to request a quote."
+  },
+  {
+    "title": "Free Trial and Demo",
+    "category": "pricing",
+    "content": "Every new customer can try the Starter plan free for 14 days without a credit card. A live 30-minute demo can be booked by emailing support@4sightai.com."
+  },
+  {
+    "title": "Onboarding and Setup Time",
+    "category": "onboarding",
+    "content": "Setup time depends on the plan. Starter chatbots go live in about 1 week, Growth plans take 3 to 4 weeks, and Enterprise projects take 6 to 10 weeks including security review and integrations."
+  },
+  {
+    "title": "Supported Integrations",
+    "category": "integrations",
+    "content": "4SightAI integrates with Slack, Microsoft Teams, WhatsApp Business, Zendesk, Salesforce, HubSpot and Shopify. A REST API and webhooks are available for custom integrations."
+  },
+  {
+    "title": "Languages and Channels",
+    "category": "integrations",
+    "content": "Chatbots support English, Hindi, Telugu and Tamil. Supported channels are the website chat widget, WhatsApp Business, Slack and Microsoft Teams."
+  },
+  {
+    "title": "Security and Compliance",
+    "category": "security",
+    "content": "Data is encrypted with AES-256 at rest and TLS 1.2 or higher in transit. We use role-based access control and keep audit logs of admin actions. Customer data is hosted in India-region cloud data centres, and our SOC 2 audit is in progress."
+  },
+  {
+    "title": "Data Privacy and Retention",
+    "category": "security",
+    "content": "Customer data and chat logs are never used to train public AI models. Chat logs are kept for 90 days by default and the retention period can be changed. Deletion requests are completed within 30 days of the request."
+  },
+  {
+    "title": "Support Response Times",
+    "category": "support",
+    "content": "Starter plan email support is answered within 2 business days. Growth plan priority support is answered within 8 business hours. Enterprise customers get 24x7 support with a 1-hour response time for critical issues."
+  },
+  {
+    "title": "Cancellation and Refund Policy",
+    "category": "policy",
+    "content": "You can cancel any plan with 30 days written notice. Annual plans can be refunded pro rata within the first 30 days. Setup and integration fees are non-refundable."
+  },
+  {
+    "title": "Uptime and Reliability",
+    "category": "support",
+    "content": "Growth and Enterprise plans are backed by a 99.9 percent monthly uptime target. Planned maintenance is announced at least 3 days in advance and takes place outside business hours."
+  },
+  {
+    "title": "Customer Success Stories",
+    "category": "case-studies",
+    "content": "An online fashion retailer cut support tickets by 42 percent in 3 months using a WhatsApp chatbot. A multi-city clinic chain reduced appointment no-shows by 30 percent with automated reminders. A digital lender now answers 65 percent of KYC questions without a human agent."
+  },
+  {
+    "title": "Training and Documentation",
+    "category": "onboarding",
+    "content": "All plans include online documentation and video tutorials. Growth plans include 2 live training sessions for your team, and Enterprise plans include a custom training programme and quarterly business reviews."
+  },
+  {
+    "title": "Partner Program and Careers",
+    "category": "company",
+    "content": "Agencies and consultants can join the reseller partner program and earn a 15 percent recurring commission on referred customers. Open roles are posted for AI engineers, solutions consultants and customer success managers; send your CV to support@4sightai.com."
+  }
+]

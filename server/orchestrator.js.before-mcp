@@ -1,0 +1,290 @@
+/**
+ * Agentic orchestrator for the 4SightAI RAG chatbot. No dependencies.
+ *
+ * index.js supplies all I/O so this file stays easy to test:
+ *   callModel(modelKey, system, user, signal) -> Promise<string>
+ *   retrieve(query)                           -> Promise<string>    knowledge-base excerpts
+ *   listTopics()                              -> Promise<string[]>  titles in the knowledge base
+ *
+ * Flow
+ *   shouldOrchestrate()  quick router: simple question -> normal RAG, complex -> agent
+ *   makePlan()           planner picks a primary model, splits the question into subtasks,
+ *                        gives each subtask its own knowledge-base search query and a model
+ *   executePlan()        subtasks run in dependency order (independent ones in parallel);
+ *                        each does its own retrieval, then answers using only that context
+ *   synthesize()         the primary model writes the single customer-facing reply
+ */
+
+const PLANNER_SYSTEM =
+  "You are the planning brain of a customer-support assistant for the company 4SightAI. " +
+  "You split a customer's question into small subtasks, decide what each subtask must look " +
+  "up in the company knowledge base, and assign each subtask to the most suitable model. " +
+  "Reply with a single JSON object and nothing else.";
+
+const PLAN_SCHEMA = `{
+  "task_summary": "one sentence",
+  "primary_model": "<model key that will write the final customer reply>",
+  "subtasks": [
+    {
+      "id": "t1",
+      "title": "short title",
+      "search_query": "what to look up in the knowledge base for this step, or empty string if no lookup is needed",
+      "instruction": "self-contained instruction for the worker",
+      "depends_on": [],
+      "model": "<model key>",
+      "reason": "why this model fits"
+    }
+  ]
+}`;
+
+const ROUTER_SYSTEM =
+  'Classify the customer message. Reply with ONLY JSON: {"mode":"simple"} or {"mode":"complex"}. ' +
+  "simple = a greeting, or one narrow question answerable from a single passage " +
+  "(contact details, one service, office hours). " +
+  "complex = several questions in one message, comparing options, recommendations, planning " +
+  "or step-by-step help, or anything that needs information combined from multiple topics.";
+
+const COMPLEX_HINTS =
+  /\b(compare|comparison|versus|vs\.?|differences?|pros and cons|recommend|plan|step[- ]by[- ]step|roadmap|as well as|both)\b/i;
+
+export function heuristicComplex(question) {
+  return (
+    question.length > 160 ||
+    (question.match(/\?/g) || []).length > 1 ||
+    COMPLEX_HINTS.test(question)
+  );
+}
+
+export function extractJson(text) {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const body = fenced ? fenced[1] : text;
+  const start = body.indexOf("{");
+  const end = body.lastIndexOf("}");
+  if (start === -1 || end === -1) throw new Error("no JSON object found");
+  return JSON.parse(body.slice(start, end + 1));
+}
+
+/** Repairs a plan from the planner: unknown models, bad dependencies, too many subtasks. */
+export function validatePlan(plan, modelKeys, fallbackModel, maxSubtasks = 4) {
+  const raw = Array.isArray(plan?.subtasks) ? plan.subtasks.slice(0, maxSubtasks) : [];
+  if (!raw.length) throw new Error("plan has no subtasks");
+  const subtasks = raw.map((s, i) => ({ ...s, id: String(s?.id || `t${i + 1}`) }));
+  const ids = new Set(subtasks.map((s) => s.id));
+  for (const s of subtasks) {
+    s.title = s.title || s.id;
+    s.instruction = s.instruction || s.title;
+    s.search_query = typeof s.search_query === "string" ? s.search_query.trim() : "";
+    s.model = modelKeys.includes(s.model) ? s.model : fallbackModel;
+    s.depends_on = (Array.isArray(s.depends_on) ? s.depends_on : [])
+      .map(String)
+      .filter((d) => ids.has(d) && d !== s.id);
+  }
+  return {
+    task_summary: plan.task_summary || "",
+    primary_model: modelKeys.includes(plan.primary_model) ? plan.primary_model : fallbackModel,
+    subtasks,
+  };
+}
+
+export function createOrchestrator({
+  models, // { key: { description } }
+  callModel,
+  retrieve,
+  listTopics = async () => [],
+  plannerModel,
+  routerModel,
+  synthModel, // optional: always write the final reply with this model, whatever the planner chose
+  supportEmail = "support@4sightai.com",
+  maxParallel = 3,
+  log = () => {},
+}) {
+  const keys = Object.keys(models);
+  if (!keys.length) throw new Error("createOrchestrator needs at least one model");
+  const planner = keys.includes(plannerModel) ? plannerModel : keys[0];
+  const router = keys.includes(routerModel) ? routerModel : keys[0];
+  const forcedSynth = keys.includes(synthModel) ? synthModel : null;
+
+  const WORKER_SYSTEM =
+    "You are a specialist worker inside the 4SightAI customer-support assistant. Complete ONLY " +
+    "your subtask, using ONLY the knowledge base excerpts and prior step outputs you are given. " +
+    "If the information is not there, say so in one short sentence. Never invent facts, prices, " +
+    "policies or contact details. Be concise.";
+
+  const SYNTH_SYSTEM =
+    "You are the official AI assistant for 4SightAI, replying directly to a customer. Write one " +
+    "clear, friendly, concise reply to the customer's question using ONLY the facts in the " +
+    "research results. If something is not covered, say you don't have that information and " +
+    `offer ${supportEmail}. Never mention subtasks, steps, models or internal processes. ` +
+    "Reply in plain text: no markdown symbols (no **, #, or tables); short paragraphs and " +
+    "simple '-' lists are fine.";
+
+  /**
+   * Tries `preferred` first, then every other model. Throws if all fail or aborted.
+   * `label` names the stage in the log, so slow or failing calls are easy to spot.
+   */
+  async function callWithFallback(preferred, system, user, signal, label = "call") {
+    const order = [preferred, ...keys.filter((k) => k !== preferred)];
+    const errors = [];
+    for (const key of order) {
+      if (signal?.aborted) throw new Error("aborted");
+      const started = Date.now();
+      try {
+        const text = await callModel(key, system, user, signal);
+        log(`${label}: ${key} answered in ${Date.now() - started} ms`);
+        return { text, model: key };
+      } catch (err) {
+        errors.push(`${key}: ${err.message}`);
+        log(`${label}: ${key} failed after ${Date.now() - started} ms (${err.message})`);
+      }
+    }
+    throw new Error(`all models failed (${errors.join(" | ")})`);
+  }
+
+  async function shouldOrchestrate(question, signal) {
+    try {
+      const text = await callModel(router, ROUTER_SYSTEM, question, signal);
+      const mode = extractJson(text).mode;
+      if (mode === "complex") return true;
+      if (mode === "simple") return false;
+    } catch (err) {
+      log(`router failed, using heuristic: ${err.message}`);
+    }
+    return heuristicComplex(question);
+  }
+
+  async function makePlan(question, signal) {
+    const catalog = keys.map((k) => `- "${k}": ${models[k].description}`).join("\n");
+    const topics = (await listTopics().catch(() => [])).join("; ") || "(unknown)";
+    let prompt =
+      `CUSTOMER QUESTION:\n${question}\n\n` +
+      `KNOWLEDGE BASE TOPICS: ${topics}\n\n` +
+      `AVAILABLE MODELS (use only these keys):\n${catalog}\n\n` +
+      "Rules:\n" +
+      "- Use 2 to 4 subtasks. Each independent part of the question gets its own subtask and its " +
+      "own focused search_query.\n" +
+      "- Use depends_on only when a step needs another step's output (comparing, recommending).\n" +
+      "- Use fast models for lookups and summaries, the strongest model for reasoning and " +
+      "comparisons.\n" +
+      "- primary_model writes the final reply: choose a model that writes clearly.\n" +
+      "- Steps may only use company facts from the knowledge base; never invent any.\n" +
+      "- Do NOT add a final 'write the answer' subtask.\n\n" +
+      `Reply with ONLY JSON in this shape:\n${PLAN_SCHEMA}`;
+    let lastErr;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { text, model } = await callWithFallback(planner, PLANNER_SYSTEM, prompt, signal, "plan");
+      try {
+        return validatePlan(extractJson(text), keys, model);
+      } catch (err) {
+        lastErr = err;
+        prompt += "\n\nYour previous reply was not valid JSON. Reply with ONLY the JSON object.";
+      }
+    }
+    throw new Error(`planner failed: ${lastErr?.message}`);
+  }
+
+  async function runSubtask(sub, results, question, signal) {
+    const started = Date.now();
+    let kb = "";
+    if (sub.search_query) {
+      try {
+        kb = await retrieve(sub.search_query);
+        log(`${sub.id}: search finished in ${Date.now() - started} ms`);
+      } catch (err) {
+        log(`${sub.id}: search failed after ${Date.now() - started} ms (${err.message})`);
+      }
+    }
+    const prior =
+      sub.depends_on
+        .map((d) => results[d])
+        .filter(Boolean)
+        .map((d) => `### ${d.id} - ${d.title}\n${d.output}`)
+        .join("\n\n") || "(none)";
+    const user =
+      `CUSTOMER QUESTION:\n${question}\n\n` +
+      `YOUR SUBTASK (${sub.id}: ${sub.title}):\n${sub.instruction}\n\n` +
+      `KNOWLEDGE BASE EXCERPTS:\n${kb || "(none retrieved)"}\n\n` +
+      `OUTPUTS FROM PRIOR STEPS:\n${prior}`;
+    try {
+      const { text, model } = await callWithFallback(
+        sub.model,
+        WORKER_SYSTEM,
+        user,
+        signal,
+        `step ${sub.id}`
+      );
+      return {
+        id: sub.id,
+        title: sub.title,
+        assigned_model: sub.model,
+        model_used: model,
+        output: text,
+        ms: Date.now() - started,
+      };
+    } catch (err) {
+      return {
+        id: sub.id,
+        title: sub.title,
+        assigned_model: sub.model,
+        model_used: null,
+        output: "[This step could not be completed.]",
+        error: err.message,
+        ms: Date.now() - started,
+      };
+    }
+  }
+
+  async function executePlan(plan, question, signal) {
+    const byId = new Map(plan.subtasks.map((s) => [s.id, s]));
+    const results = Object.create(null);
+    let pending = plan.subtasks.map((s) => s.id);
+    while (pending.length) {
+      if (signal?.aborted) throw new Error("aborted");
+      let ready = pending.filter((id) => byId.get(id).depends_on.every((d) => d in results));
+      if (!ready.length) {
+        log("dependency cycle detected; running the remaining steps without waiting");
+        ready = [...pending];
+      }
+      log(`running: ${ready.join(", ")}`);
+      for (let i = 0; i < ready.length; i += maxParallel) {
+        const chunk = ready.slice(i, i + maxParallel);
+        const done = await Promise.all(
+          chunk.map((id) => runSubtask(byId.get(id), results, question, signal))
+        );
+        for (const r of done) results[r.id] = r;
+      }
+      pending = pending.filter((id) => !(id in results));
+    }
+    return plan.subtasks.map((s) => results[s.id]);
+  }
+
+  async function synthesize(question, plan, results, signal) {
+    const parts = results.map((r) => `## ${r.id} - ${r.title}\n${r.output}`).join("\n\n");
+    const user =
+      `CUSTOMER QUESTION:\n${question}\n\nRESEARCH RESULTS:\n${parts}\n\n` +
+      "Write the reply to the customer.";
+    const writer = forcedSynth || plan.primary_model;
+    const { text } = await callWithFallback(writer, SYNTH_SYSTEM, user, signal, "synthesis");
+    return text;
+  }
+
+  async function answer(question, signal) {
+    const started = Date.now();
+    const plan = await makePlan(question, signal);
+    const planMs = Date.now() - started;
+    log(
+      `plan: primary=${plan.primary_model}${forcedSynth ? ` (writer forced to ${forcedSynth})` : ""}; ` +
+        plan.subtasks.map((s) => `${s.id}[${s.model}]${s.search_query ? ` "${s.search_query}"` : ""}`).join(", ")
+    );
+    const stepsStarted = Date.now();
+    const results = await executePlan(plan, question, signal);
+    const stepsMs = Date.now() - stepsStarted;
+    if (results.every((r) => !r.model_used)) throw new Error("every step failed");
+    const synthStarted = Date.now();
+    const reply = await synthesize(question, plan, results, signal);
+    const synthMs = Date.now() - synthStarted;
+    log(`timing: planning ${planMs} ms, steps ${stepsMs} ms, synthesis ${synthMs} ms`);
+    return { reply, plan, results, ms: Date.now() - started };
+  }
+
+  return { shouldOrchestrate, makePlan, executePlan, synthesize, answer };
+}

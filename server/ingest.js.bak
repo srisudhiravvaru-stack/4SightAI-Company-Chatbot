@@ -1,0 +1,57 @@
+import { MongoClient } from "mongodb";
+import { GoogleGenAI } from "@google/genai";
+import dotenv from "dotenv";
+
+dotenv.config();
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const client = new MongoClient(process.env.MONGO_URI);
+
+// Add your 4SightAI company data here
+const companyDocs = [
+  {
+    title: "About 4SightAI",
+    content: "4SightAI builds custom enterprise AI chatbots, workflow automation, and predictive analytics solutions.",
+  },
+  {
+    title: "Contact & Support",
+    content: "You can reach 4SightAI support at support@4sightai.com. Office hours are Monday to Friday, 9 AM to 6 PM IST.",
+  },
+  {
+    title: "Services & Pricing",
+    content: "4SightAI offers custom AI consulting, RAG knowledge base integration, and SaaS deployment plans.",
+  },
+];
+
+async function runIngestion() {
+  try {
+    await client.connect();
+    const collection = client
+      .db(process.env.DB_NAME)
+      .collection(process.env.COLLECTION_NAME);
+
+    // Clear old documents to avoid duplicates when re-running
+    await collection.deleteMany({});
+
+    for (const doc of companyDocs) {
+      const embedRes = await ai.models.embedContent({
+        model: "text-embedding-004",
+        contents: `${doc.title}: ${doc.content}`,
+      });
+
+      await collection.insertOne({
+        title: doc.title,
+        content: doc.content,
+        embedding: embedRes.embeddings.values,
+      });
+    }
+
+    console.log("Success! Refresh MongoDB Compass to view your embedded documents.");
+  } catch (err) {
+    console.error("Ingestion error:", err);
+  } finally {
+    await client.close();
+  }
+}
+
+runIngestion();
