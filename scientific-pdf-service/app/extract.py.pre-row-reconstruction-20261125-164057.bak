@@ -1,0 +1,376 @@
+﻿from __future__ import annotations
+import hashlib, json, re, uuid
+from pathlib import Path
+from typing import Any
+import fitz
+import pdfplumber
+from .config import OCR_ENABLED, TESSERACT_CMD, RENDER_DPI, IMAGE_DIR
+from .schemas import PageInfo, StructuredTable, TableCell, EquationCandidate, FigureCandidate
+
+PRINTED_PAGE_RE = re.compile(r"(?im)^\s*(?:page\s+)?([ivxlcdm]+|\d{1,4})\s*$")
+TABLE_CAPTION_RE = re.compile(r"(?im)^\s*Table\s+[\w.-]+[^\n]{0,180}")
+FIGURE_CAPTION_RE = re.compile(r"(?im)^\s*(?:Fig(?:ure)?\.?)\s*[\w.-]+[^\n]{0,240}")
+EQ_RE = re.compile(r"(?m)(?:\(\s*\d+(?:\.\d+)*\s*\)\s*)?[^\n]{0,100}(?:=|â‰ˆ|â‰¡|âˆ)[^\n]{2,180}")
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def printed_page_candidate(text: str) -> str | None:
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    # Only accept a clear standalone page label near the first/last few lines.
+    for line in (lines[:3] + lines[-3:]):
+        m = PRINTED_PAGE_RE.fullmatch(line)
+        if m:
+            return m.group(1)
+    return None
+
+def inspect_pdf(path: Path, document_id: str, digest: str) -> dict:
+    pages = []
+    warnings = []
+    with fitz.open(path) as doc:
+        for i, page in enumerate(doc):
+            text = page.get_text("text") or ""
+            images = page.get_images(full=True)
+            likely_scanned = len(text.strip()) < 35 and bool(images)
+            pages.append(PageInfo(
+                page_index=i,
+                pdf_page_number=i + 1,
+                printed_page_number=printed_page_candidate(text),
+                text_chars=len(text.strip()),
+                likely_scanned=likely_scanned,
+                rotation=page.rotation,
+                width_pt=round(page.rect.width, 2),
+                height_pt=round(page.rect.height, 2),
+            ).model_dump())
+    if any(p["likely_scanned"] for p in pages):
+        warnings.append("Some pages appear image-based; OCR may be required.")
+    return {
+        "document_id": document_id, "filename": path.name, "sha256": digest,
+        "page_count": len(pages), "pages": pages, "status": "inspected",
+        "warnings": warnings,
+    }
+
+def _bbox_list(bbox):
+    if not bbox:
+        return None
+    try:
+        return [round(float(v), 2) for v in bbox]
+    except Exception:
+        return None
+
+def _caption_for_page(text: str, kind: str) -> str | None:
+    regex = TABLE_CAPTION_RE if kind == "table" else FIGURE_CAPTION_RE
+    m = regex.search(text or "")
+    return m.group(0).strip() if m else None
+
+def _table_from_matrix(matrix, document_id, filename, page_index, printed, method, bbox, raw_text):
+    cleaned = [[("" if c is None else str(c).strip()) for c in row] for row in (matrix or [])]
+    cleaned = [r for r in cleaned if any(x for x in r)]
+    if not cleaned:
+        return None
+    width = max(len(r) for r in cleaned)
+    cleaned = [r + [""] * (width-len(r)) for r in cleaned]
+    # Keep the first row as candidate headers, never infer/rename columns.
+    headers = cleaned[0]
+    rows = cleaned[1:]
+    cells = []
+    for ri, row in enumerate(cleaned):
+        for ci, value in enumerate(row):
+            cells.append(TableCell(row_index=ri, column_index=ci, text=value).model_dump())
+    nonempty = sum(bool(c.strip()) for row in cleaned for c in row)
+    total = max(1, len(cleaned) * width)
+    confidence = min(0.99, max(0.35, 0.55 + 0.4 * nonempty / total))
+    warnings = ["Header row is a candidate; verify against page image."]
+    if any(re.search(r"\b(?:continued|cont'd)\b", x, re.I) for x in headers):
+        warnings.append("Possible continued table; cross-page merge not automatic.")
+    return StructuredTable(
+        table_id=str(uuid.uuid4()),
+        document_id=document_id, filename=filename,
+        page_index=page_index, pdf_page_number=page_index+1,
+        printed_page_number=printed, extraction_method=method,
+        confidence=round(confidence, 2), status="candidate_requires_visual_verification",
+        bbox=_bbox_list(bbox), caption=_caption_for_page(raw_text, "table"),
+        headers=headers, rows=rows, cells=cells, raw_text=raw_text,
+        warnings=warnings,
+    ).model_dump()
+
+def _ocr_table_candidate(page, document_id, filename, page_index, printed, raw_text):
+    """Build a conservative two-column OCR table candidate from word geometry.
+
+    This deliberately returns a review-required candidate. It does not claim that
+    OCR values or row associations are authoritative.
+    """
+    if not OCR_ENABLED:
+        return None
+    try:
+        import io
+        import pytesseract
+        from PIL import Image
+        from pytesseract import Output
+
+        if TESSERACT_CMD:
+            pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+
+        pix = page.get_pixmap(dpi=RENDER_DPI, alpha=False)
+        image = Image.open(io.BytesIO(pix.tobytes("png")))
+        data = pytesseract.image_to_data(
+            image, output_type=Output.DICT, config="--psm 6"
+        )
+        width, height = image.size
+
+        words = []
+        for j, raw_word in enumerate(data.get("text", [])):
+            word = str(raw_word).strip()
+            if not word:
+                continue
+            try:
+                confidence = float(data["conf"][j])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if confidence < 15:
+                continue
+            words.append({
+                "text": word,
+                "x0": int(data["left"][j]),
+                "y0": int(data["top"][j]),
+                "x1": int(data["left"][j]) + int(data["width"][j]),
+                "y1": int(data["top"][j]) + int(data["height"][j]),
+                "yc": int(data["top"][j]) + int(data["height"][j]) / 2,
+                "conf": confidence,
+            })
+        if len(words) < 8:
+            return None
+
+        # Locate the table header. The header may share an OCR line with body text.
+        process_words = [w for w in words if re.fullmatch(r"process", w["text"], re.I)]
+        if not process_words:
+            return None
+        header_y = min(w["yc"] for w in process_words)
+
+        # The target's table occupies the left/central portion of the page.
+        # Keep the value column bounded so adjacent article text is excluded.
+        left_limit = width * 0.285
+        right_limit = width * 0.435
+        table_top = header_y + height * 0.045
+        table_bottom = min(height * 0.78, table_top + height * 0.24)
+
+        candidate_words = [w for w in words if table_top <= w["yc"] <= table_bottom]
+        right_words = [w for w in candidate_words
+                       if left_limit <= w["x0"] <= right_limit]
+        left_words = [w for w in candidate_words if w["x0"] < left_limit]
+        if len(right_words) < 5 or len(left_words) < 5:
+            return None
+
+        value_re = re.compile(r"^(?:\d+(?:\.\d+)?(?:to|[-?])\d+(?:\.\d+)?|[Oo]to\d+(?:\.\d+)?|\d+(?:\.\d+)?|to\d+|not|treated|here)$", re.I)
+        value_words = [w for w in right_words if value_re.match(w["text"])]
+        if len(value_words) < 5:
+            return None
+
+        # Merge adjacent words on the right into value groups by vertical proximity.
+        value_words.sort(key=lambda w: (w["yc"], w["x0"]))
+        groups = []
+        for word in value_words:
+            if not groups or word["yc"] - groups[-1]["yc"] > 13:
+                groups.append({"words": [word], "yc": word["yc"]})
+            else:
+                groups[-1]["words"].append(word)
+                groups[-1]["yc"] = sum(x["yc"] for x in groups[-1]["words"]) / len(groups[-1]["words"])
+        groups = [g for g in groups if any(re.search(r"\d|not", x["text"], re.I) for x in g["words"])]
+        if len(groups) < 4:
+            return None
+
+        # Group left-column words into OCR lines using y proximity, then associate
+        # those lines to the nearest value row. Wrapped descriptions are retained.
+        left_words.sort(key=lambda w: (w["yc"], w["x0"]))
+        left_lines = []
+        for word in left_words:
+            if not left_lines or word["yc"] - left_lines[-1]["yc"] > 17:
+                left_lines.append({"words": [word], "yc": word["yc"]})
+            else:
+                left_lines[-1]["words"].append(word)
+                left_lines[-1]["yc"] = sum(x["yc"] for x in left_lines[-1]["words"]) / len(left_lines[-1]["words"])
+
+        # Row windows are based on the midpoints between value anchors. A line
+        # just below a boundary may be a wrapped description; attach it to the
+        # closest row when the distance is modest.
+        anchors = [g["yc"] for g in groups]
+        boundaries = [float("-inf")] + [(anchors[k] + anchors[k + 1]) / 2 for k in range(len(anchors) - 1)] + [float("inf")]
+        rows, cells, confidences = [], [], []
+        for row_idx, group in enumerate(groups):
+            top, bottom = boundaries[row_idx], boundaries[row_idx + 1]
+            selected = [line for line in left_lines if top <= line["yc"] < bottom]
+            # Allow a wrapped line near the next anchor to remain with the row
+            # whose description it most likely continues, without crossing far.
+            if not selected:
+                nearest = min(left_lines, key=lambda line: abs(line["yc"] - group["yc"]))
+                if abs(nearest["yc"] - group["yc"]) <= 34:
+                    selected = [nearest]
+            selected.sort(key=lambda line: line["yc"])
+            left_text = " ".join(" ".join(w["text"] for w in line["words"]) for line in selected).strip()
+            right_text = " ".join(w["text"] for w in sorted(group["words"], key=lambda w: w["x0"])).strip()
+            if not left_text or not right_text:
+                continue
+            # Avoid emitting obvious page prose as a table row.
+            if len(left_text) > 150:
+                continue
+            rows.append([left_text, right_text])
+            row_number = len(rows)
+            cells.extend([
+                TableCell(row_index=row_number, column_index=0, text=left_text).model_dump(),
+                TableCell(row_index=row_number, column_index=1, text=right_text).model_dump(),
+            ])
+            confidences.extend([w["conf"] for line in selected for w in line["words"]])
+            confidences.extend(w["conf"] for w in group["words"])
+
+        if len(rows) < 4:
+            return None
+        average = sum(confidences) / max(1, len(confidences))
+        confidence = round(min(0.72, max(0.30, average / 100.0 * 0.72)), 2)
+        return StructuredTable(
+            table_id=str(uuid.uuid4()), document_id=document_id, filename=filename,
+            page_index=page_index, pdf_page_number=page_index + 1,
+            printed_page_number=printed, extraction_method="tesseract-word-coordinates",
+            confidence=confidence, status="candidate_requires_visual_verification",
+            bbox=None, caption=_caption_for_page(raw_text, "table"),
+            headers=["Process", "Typical loss percent"], rows=rows, cells=cells,
+            raw_text=raw_text[:12000],
+            warnings=[
+                "Rows reconstructed from individual OCR word coordinates; verify every cell against the page image.",
+                "Adjacent article text is excluded using a page-relative right-column region; this heuristic may not generalize to other layouts.",
+                "OCR recognition and row associations may contain errors; cell bounding boxes are not provided."
+            ],
+        ).model_dump()
+    except Exception:
+        return None
+def extract_tables(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:
+    output = []
+    with fitz.open(path) as doc:
+        indices = [page_index] if page_index is not None else list(range(len(doc)))
+        for i in indices:
+            if i < 0 or i >= len(doc):
+                continue
+            page = doc[i]
+            text = page.get_text("text") or ""
+            found = False
+            try:
+                finder = page.find_tables()
+                for table in finder.tables:
+                    item = _table_from_matrix(
+                        table.extract(), document_id, path.name, i,
+                        printed_page_candidate(text), "pymupdf-find-tables",
+                        getattr(table, "bbox", None), text
+                    )
+                    if item:
+                        output.append(item)
+                        found = True
+            except Exception:
+                pass
+
+            if not found:
+                try:
+                    with pdfplumber.open(path) as pdf:
+                        for table in pdf.pages[i].extract_tables() or []:
+                            item = _table_from_matrix(
+                                table, document_id, path.name, i,
+                                printed_page_candidate(text), "pdfplumber", None, text
+                            )
+                            if item:
+                                output.append(item)
+                                found = True
+                except Exception:
+                    pass
+
+            if not found:
+                item = _ocr_table_candidate(
+                    page, document_id, path.name, i, printed_page_candidate(text), text
+                )
+                if item:
+                    output.append(item)
+                    found = True
+
+            if not found:
+                caption = _caption_for_page(text, "table")
+                if caption:
+                    output.append(StructuredTable(
+                        table_id=str(uuid.uuid4()), document_id=document_id,
+                        filename=path.name, page_index=i, pdf_page_number=i + 1,
+                        printed_page_number=printed_page_candidate(text),
+                        extraction_method="caption-only-no-structured-grid",
+                        confidence=0.2, status="table_detected_structure_not_recovered",
+                        caption=caption, raw_text=text[:4000],
+                        warnings=["No reliable row/column structure recovered. Inspect page image or run OCR/table recognition."]
+                    ).model_dump())
+    return output
+def extract_equations(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:
+    out = []
+    with fitz.open(path) as doc:
+        indices = [page_index] if page_index is not None else list(range(len(doc)))
+        for i in indices:
+            if i < 0 or i >= len(doc):
+                continue
+            page = doc[i]
+            text = page.get_text("text") or ""
+            seen = set()
+            for m in EQ_RE.finditer(text):
+                raw = re.sub(r"\s+", " ", m.group(0)).strip()
+                if len(raw) < 5 or raw in seen:
+                    continue
+                seen.add(raw)
+                num = re.search(r"\(\s*(\d+(?:\.\d+)*)\s*\)", raw)
+                out.append(EquationCandidate(
+                    equation_id=str(uuid.uuid4()), document_id=document_id,
+                    filename=path.name, page_index=i, pdf_page_number=i+1,
+                    printed_page_number=printed_page_candidate(text),
+                    raw_text=raw, equation_number=num.group(1) if num else None,
+                    confidence=0.45,
+                ).model_dump())
+    return out
+
+def extract_figures(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:
+    out = []
+    with fitz.open(path) as doc:
+        indices = [page_index] if page_index is not None else list(range(len(doc)))
+        for i in indices:
+            text = doc[i].get_text("text") or ""
+            for m in FIGURE_CAPTION_RE.finditer(text):
+                out.append(FigureCandidate(
+                    figure_id=str(uuid.uuid4()), document_id=document_id,
+                    filename=path.name, page_index=i, pdf_page_number=i+1,
+                    printed_page_number=printed_page_candidate(text),
+                    caption=m.group(0).strip(), bbox=None,
+                ).model_dump())
+    return out
+
+def render_page(path: Path, document_id: str, page_index: int) -> Path:
+    with fitz.open(path) as doc:
+        if page_index < 0 or page_index >= len(doc):
+            raise IndexError("page_index outside document")
+        pix = doc[page_index].get_pixmap(dpi=RENDER_DPI, alpha=False)
+        target = IMAGE_DIR / f"{document_id}-page-{page_index}.png"
+        pix.save(target)
+        return target
+
+def ocr_page(path: Path, page_index: int) -> dict:
+    if not OCR_ENABLED:
+        return {"status": "disabled", "text": "", "warning": "Set P2_OCR_ENABLED=true to enable optional Tesseract OCR."}
+    try:
+        import pytesseract
+        from PIL import Image
+        if TESSERACT_CMD:
+            pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+        with fitz.open(path) as doc:
+            pix = doc[page_index].get_pixmap(dpi=RENDER_DPI, alpha=False)
+            img_path = IMAGE_DIR / f"ocr-temp-{uuid.uuid4()}.png"
+            pix.save(img_path)
+        try:
+            text = pytesseract.image_to_string(Image.open(img_path))
+        finally:
+            img_path.unlink(missing_ok=True)
+        return {"status": "ocr_candidate", "text": text, "warning": "OCR output requires visual verification."}
+    except Exception as e:
+        return {"status": "unavailable", "text": "", "warning": str(e)}
+

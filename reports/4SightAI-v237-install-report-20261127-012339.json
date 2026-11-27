@@ -1,0 +1,40 @@
+{
+    "patch":  "4SightAI v2.3.7 PDF Cell Preview and Formula Review Fix",
+    "version":  "2.3.7",
+    "status":  "installed",
+    "startedAt":  "2026-11-27T01:23:39.0613745+05:30",
+    "finishedAt":  "2026-11-27T01:24:15.3903199+05:30",
+    "projectRoot":  "C:\\Users\\HP\\company-chatbot",
+    "backupDirectory":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v237-20261127-012339",
+    "changedFiles":  [
+                         "scientific-pdf-service/app/extract.py",
+                         "scientific-pdf-service/app/main.py",
+                         "scientific-pdf-service/tests/test_caption_anchored_tables.py"
+                     ],
+    "createdFiles":  [
+                         "scientific-pdf-service/tests/test_pdf_crop_padding_v237.py"
+                     ],
+    "tests":  [
+                  {
+                      "name":  "Python byte-compilation",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v237-20261127-012339\\test-logs\\python-compile.log"
+                  },
+                  {
+                      "name":  "Complete scientific PDF service regression suite",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v237-20261127-012339\\test-logs\\pytest.log"
+                  }
+              ],
+    "failure":  "",
+    "rollbackCompleted":  true,
+    "notes":  [
+                  "This patch updates only Python PDF extraction/display source and regression tests.",
+                  "The original measured cell bbox is preserved; preview images use separate expanded display geometry.",
+                  "Formula transcriptions remain pending reviewer confirmation. The earlier p_v,s interpretation is retained as an alternative to the current p_v,l reading.",
+                  "Stop the Uvicorn service before installation and restart it after success.",
+                  "Node.js, React, MongoDB, PDF datasets, .env values, credentials, node_modules and .venv packages are not replaced."
+              ]
+}

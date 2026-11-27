@@ -1,0 +1,15 @@
+﻿from pathlib import Path
+import pytest
+from app.extract import extract_tables
+
+DOCUMENT_ID = "87983a2fe2fd9e900494438023e8fabf6dcc3c1ce36874efb48a01dfaed969ac"
+PDF_PATH = Path("data/uploads") / f"{DOCUMENT_ID}.pdf"
+
+
+def test_known_nasa_page_33_native_table_extraction():
+    if not PDF_PATH.exists():
+        pytest.skip("Known NASA regression PDF is not present")
+    tables = extract_tables(PDF_PATH, DOCUMENT_ID, page_index=33)
+    native = [t for t in tables if t.get("extraction_method") == "pymupdf-native-word-coordinates"]
+    assert native, "Native-coordinate extractor did not return a table candidate"
+    assert len(native[0]["rows"]) >= 4

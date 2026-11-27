@@ -1,29 +1,91 @@
-# Dependencies
-node_modules/
+
+# ==========================================
+# Python environments and caches
+# ==========================================
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+*.pyc
+*.pyo
+
+# ==========================================
+# Backup directories and files
+# ==========================================
+**/backup_*/
+**/backups/
+**/*_backup_*
+
+# ==========================================
+# Generated vector database
+# ==========================================
+/server/chroma-data/
+
+# ==========================================
+# Generated archives
+# ==========================================
+/chatbot-source.zip
+/company-chatbot.zip
+
+# ==========================================
+# Test artifacts
+# ==========================================
+.coverage
+htmlcov/
+
+# ==========================================
+# Additional local development exclusions
+# ==========================================
+
+# VS Code workspace
+.vscode/
+
+# Python environments and caches
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+*.pyc
+*.pyo
+
+# All backup directories and files
+**/backup_*/
+**/backups/
+**/backup_*
+**/*_backup_*
+*.before-*
+
+# Environment secrets and temporary env backups
+**/.env
+**/.env.*
+!**/.env.example
+
+# Node dependencies
 **/node_modules/
 
-# Environment variables and secrets
-.env
-.env.*
-!.env.example
+# Generated ChromaDB database
+/server/chroma-data/
 
-# Build outputs
-dist/
-build/
-coverage/
+# Generated archives
+/chatbot-source.zip
+/company-chatbot.zip
 
-# Logs
-*.log
-npm-debug.log*
+# Test artifacts
+.coverage
+htmlcov/
 
-# IDE
-.vscode/
-.idea/
 
-# OS
-.DS_Store
-Thumbs.db
+# Scientific PDF generated data
+/scientific-pdf-service/data/page_images/
+/scientific-pdf-service/data/results/
+/scientific-pdf-service/data/uploads/
 
-# Temporary backup files
-*.before-*
-*.bak
+# NASA generated embedding checkpoint
+/server/nasa/embedding_checkpoint.jsonl
+
+# Local scientific PDF runtime files
+/scientific-pdf-service/*.txt

@@ -1,0 +1,39 @@
+﻿{
+    "patch":  "4SightAI v2.4.2.3 User-Source Compatible Extraction Quality Engine (Windows-portable pytest temp-path fix)",
+    "version":  "2.4.2.3",
+    "status":  "completed",
+    "project_root":  "C:\\Users\\HP\\company-chatbot",
+    "started_at":  "2026-11-27T14:32:48.5723249+05:30",
+    "finished_at":  "2026-11-27T14:34:16.9843846+05:30",
+    "changed_existing_files":  [
+                                   "server/orchestrator.js",
+                                   "server/nasa-native/index.js",
+                                   "scientific-pdf-service/app/main.py",
+                                   "scientific-pdf-service/requirements.txt"
+                               ],
+    "created_files":  [
+                          "scientific-pdf-service/app/quality_engine.py",
+                          "scientific-pdf-service/app/quality_api.py",
+                          "scientific-pdf-service/app/quality_chunk_worker_v242.py",
+                          "scientific-pdf-service/tests/test_quality_engine_v242.py",
+                          "scientific-pdf-service/tests/test_quality_api_v242.py",
+                          "scientific-pdf-service/tests/test_installer_hook_v242.py",
+                          "scientific-pdf-service/tests/quality_native_extraction_v242.mjs",
+                          "scientific-pdf-service/tools/install_quality_v242.py",
+                          "scientific-pdf-service/tools/run_quality_audit_v242.py",
+                          "scientific-pdf-service/docs/QUALITY_V242_GUIDE.md"
+                      ],
+    "backup_root":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2423-20261127-143248",
+    "rollback_script":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2423-20261127-143248\\Rollback-4SightAI-v2.4.2.3.ps1",
+    "test_results":  {
+                         "python_compile_exit_code":  0,
+                         "python_pytest_exit_code":  0,
+                         "node_smoke_exit_code":  0
+                     },
+    "opencv_available":  true,
+    "python_ocr_wrappers_available":  true,
+    "tesseract_executable_available":  true,
+    "warnings":  [
+
+                 ]
+}

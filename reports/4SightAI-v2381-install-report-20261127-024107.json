@@ -1,0 +1,44 @@
+{
+    "patch":  "4SightAI v2.3.8.1 Collection Audit Test Runner Hotfix",
+    "version":  "2.3.8.1",
+    "status":  "installed",
+    "startedAt":  "2026-11-27T02:41:07.7414909+05:30",
+    "finishedAt":  "2026-11-27T02:42:05.9770921+05:30",
+    "projectRoot":  "C:\\Users\\HP\\company-chatbot",
+    "backupDirectory":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v2381-20261127-024107",
+    "changedFiles":  [
+                         "scientific-pdf-service/app/extract.py",
+                         "scientific-pdf-service/app/main.py",
+                         "scientific-pdf-service/tests/test_caption_anchored_tables.py",
+                         "scientific-pdf-service/tests/test_pdf_crop_padding_v237.py",
+                         "scientific-pdf-service/tests/test_pdf_extraction_reliability_v236.py"
+                     ],
+    "createdFiles":  [
+                         "scientific-pdf-service/tests/conftest.py",
+                         "scientific-pdf-service/tests/run_pytest_with_shutdown.py",
+                         "scientific-pdf-service/tests/test_pdf_review_persistence_audit_v238.py"
+                     ],
+    "tests":  [
+                  {
+                      "name":  "Python byte-compilation",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v2381-20261127-024107\\test-logs\\python-compile.log"
+                  },
+                  {
+                      "name":  "Complete scientific PDF service regression suite (supervised)",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v2381-20261127-024107\\test-logs\\pytest.log"
+                  }
+              ],
+    "failure":  "",
+    "rollbackCompleted":  true,
+    "notes":  [
+                  "This patch updates only Python PDF extraction/review APIs and PDF service regression tests.",
+                  "Reviewer decisions persist in per-document asset JSON and manifests; deterministic asset IDs preserve review state across extraction reruns.",
+                  "The four 1994 Table 1 formulas are persisted as reviewer-confirmed from the user-supplied source page and cell crops; p_v,l is selected and p_v,s remains an audit alternative.",
+                  "Stop the Uvicorn service before installation and restart it after success. Run POST /collection-audits/run only after all seven original PDFs are registered.",
+                  "Node.js, React, MongoDB, PDF datasets, .env values, credentials, node_modules and .venv packages are not replaced."
+              ]
+}

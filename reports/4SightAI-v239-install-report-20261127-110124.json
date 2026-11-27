@@ -1,0 +1,47 @@
+{
+    "patch":  "4SightAI v2.3.9 Scientific PDF Extraction Accuracy Upgrade",
+    "version":  "2.3.9",
+    "status":  "installed",
+    "startedAt":  "2026-11-27T11:01:24.0143352+05:30",
+    "finishedAt":  "2026-11-27T11:03:48.2686743+05:30",
+    "projectRoot":  "C:\\Users\\HP\\company-chatbot",
+    "backupDirectory":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v239-20261127-110124",
+    "changedFiles":  [
+                         "scientific-pdf-service/app/extract.py",
+                         "scientific-pdf-service/app/main.py",
+                         "scientific-pdf-service/requirements.txt",
+                         "scientific-pdf-service/tests/test_caption_anchored_tables.py"
+                     ],
+    "createdFiles":  [
+                         "scientific-pdf-service/tests/test_accuracy_upgrade_v239.py"
+                     ],
+    "tests":  [
+                  {
+                      "name":  "OpenCV dependency installation",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v239-20261127-110124\\test-logs\\opencv-install.log"
+                  },
+                  {
+                      "name":  "Python byte-compilation",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v239-20261127-110124\\test-logs\\python-compile.log"
+                  },
+                  {
+                      "name":  "Complete scientific PDF service regression suite (supervised)",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v239-20261127-110124\\test-logs\\pytest.log"
+                  }
+              ],
+    "failure":  "",
+    "rollbackCompleted":  true,
+    "notes":  [
+                  "OpenCV adds geometry-based table/figure localization; source text remains separate from geometric inference.",
+                  "No table, equation, or figure is automatically marked visually verified by extraction.",
+                  "Unmatched prior candidates and reviewer decisions are preserved and explicitly labeled as historical.",
+                  "Stop/restart Uvicorn after installation. The existing PDF uploads, result assets, and MongoDB data are not replaced.",
+                  "Tesseract remains optional and disabled unless separately configured."
+              ]
+}

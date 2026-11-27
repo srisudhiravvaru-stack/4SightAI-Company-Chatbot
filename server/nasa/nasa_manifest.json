@@ -1,0 +1,66 @@
+{
+  "documents": [
+    {
+      "sourceFile": "19720026079.pdf",
+      "title": "Liquid Propellant Rocket Combustion Instability",
+      "year": 1972,
+      "totalPages": 657,
+      "chunksCreated": 786,
+      "pagesWithoutSelectableText": [
+        255,
+        282,
+        283,
+        287
+      ]
+    },
+    {
+      "sourceFile": "19740023268.pdf",
+      "title": "Analysis of Combustion Instability in Liquid Propellant Engines With or Without Acoustic Cavities",
+      "year": 1974,
+      "totalPages": 111,
+      "chunksCreated": 114,
+      "pagesWithoutSelectableText": []
+    },
+    {
+      "sourceFile": "19940018573.pdf",
+      "title": "Development of a Computational Testbed for Numerical Simulation of Combustion Instability",
+      "year": 1994,
+      "totalPages": 5,
+      "chunksCreated": 5,
+      "pagesWithoutSelectableText": []
+    },
+    {
+      "sourceFile": "20040085915.pdf",
+      "title": "On Nonlinear Combustion Instability in Liquid Propellant Rocket Motors",
+      "year": 2004,
+      "totalPages": 13,
+      "chunksCreated": 18,
+      "pagesWithoutSelectableText": []
+    },
+    {
+      "sourceFile": "20150016318.pdf",
+      "title": "Assessing Spontaneous Combustion Instability With Nonlinear Time Series Analysis",
+      "year": 2015,
+      "totalPages": 1,
+      "chunksCreated": 1,
+      "pagesWithoutSelectableText": []
+    },
+    {
+      "sourceFile": "20160008013.pdf",
+      "title": "Advanced Booster Liquid Engine Combustion Stability",
+      "year": 2016,
+      "totalPages": 2,
+      "chunksCreated": 2,
+      "pagesWithoutSelectableText": []
+    },
+    {
+      "sourceFile": "20170000439.pdf",
+      "title": "Techniques for Liquid Rocket Combustion Spontaneous Stability and Rough Combustion Assessments",
+      "year": 2017,
+      "totalPages": 1,
+      "chunksCreated": 1,
+      "pagesWithoutSelectableText": []
+    }
+  ],
+  "totalChunks": 927
+}

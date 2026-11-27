@@ -1,0 +1,40 @@
+{
+    "patch":  "4SightAI v2.3.6 PDF Extraction Reliability",
+    "version":  "2.3.6",
+    "status":  "installed",
+    "startedAt":  "2026-11-27T00:57:09.7813246+05:30",
+    "finishedAt":  "2026-11-27T00:57:35.9486978+05:30",
+    "projectRoot":  "C:\\Users\\HP\\company-chatbot",
+    "backupDirectory":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v236-20261127-005709",
+    "changedFiles":  [
+                         "scientific-pdf-service/app/extract.py",
+                         "scientific-pdf-service/app/main.py",
+                         "scientific-pdf-service/app/schemas.py",
+                         "scientific-pdf-service/tests/test_caption_anchored_tables.py"
+                     ],
+    "createdFiles":  [
+                         "scientific-pdf-service/tests/test_pdf_extraction_reliability_v236.py"
+                     ],
+    "tests":  [
+                  {
+                      "name":  "Python byte-compilation",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v236-20261127-005709\\test-logs\\python-compile.log"
+                  },
+                  {
+                      "name":  "Complete scientific PDF service pytest suite",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v236-20261127-005709\\test-logs\\pytest.log"
+                  }
+              ],
+    "failure":  "",
+    "rollbackCompleted":  true,
+    "notes":  [
+                  "This patch updates only the Python scientific PDF service, its schemas, and regression tests.",
+                  "Original PDF datasets, MongoDB records, Node files, client files, environment files, credentials, node_modules and .venv packages are not overwritten.",
+                  "Restart Uvicorn after a successful installation. The Node.js server does not need to be restarted for this Python-only patch.",
+                  "Formula transcriptions remain pending reviewer confirmation; OCR candidates are never silently promoted as verified formulas."
+              ]
+}

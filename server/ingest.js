@@ -1,12 +1,13 @@
 import { readFile } from "node:fs/promises";
-import { MongoClient } from "mongodb";
+import { createHash } from "node:crypto";
+import { connectChroma, getCosineCollection, getCollectionRows } from "./chroma-store.js";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 
 dotenv.config();
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const client = new MongoClient(process.env.MONGO_URI);
+
 const EMBED_MODEL = process.env.EMBED_MODEL || "gemini-embedding-001";
 const BATCH_SIZE = 10;
 
@@ -74,34 +75,41 @@ async function runIngestion() {
     // Embed first, so a failed embedding never leaves the collection empty.
     const vectors = await embedAll(docs.map((d) => `${d.title}: ${d.content}`));
 
-    await client.connect();
-    const collection = client
-      .db(process.env.DB_NAME)
-      .collection(process.env.COLLECTION_NAME);
+    const client = await connectChroma(process.env.CHROMA_URL || "http://127.0.0.1:8000");
+    const collectionName = process.env.CHROMA_COMPANY_COLLECTION || "company_knowledge";
+    const collection = await getCosineCollection(client, collectionName);
+    const ids = docs.map((doc) => createHash("sha256")
+      .update(`${doc.title}|${doc.category || "general"}|${doc.content}`)
+      .digest("hex"));
 
-    // Replace old documents. Re-run this after changing EMBED_MODEL or knowledge.json,
-    // because vectors from different embedding models cannot be compared.
-    await collection.deleteMany({});
-    await collection.insertMany(
-      docs.map((d, i) => ({
-        title: d.title,
-        category: d.category || "general",
-        content: d.content,
-        embedding: vectors[i],
-        embeddingModel: EMBED_MODEL,
-      }))
-    );
+    // Upsert first, then prune stale IDs. A partial ingestion does not empty the collection.
+    const previous = await getCollectionRows(collection, { includeDocuments: false });
+    for (let i = 0; i < docs.length; i += BATCH_SIZE) {
+      const batchDocs = docs.slice(i, i + BATCH_SIZE);
+      await collection.upsert({
+        ids: ids.slice(i, i + BATCH_SIZE),
+        embeddings: vectors.slice(i, i + BATCH_SIZE),
+        documents: batchDocs.map((doc) => doc.content),
+        metadatas: batchDocs.map((doc) => ({
+          title: doc.title,
+          category: doc.category || "general",
+          embeddingModel: EMBED_MODEL,
+        })),
+      });
+      console.log(`Stored ${Math.min(i + BATCH_SIZE, docs.length)} / ${docs.length}`);
+    }
+    const keep = new Set(ids);
+    const stale = previous.map((row) => row.id).filter((id) => !keep.has(id));
+    for (let i = 0; i < stale.length; i += 500) {
+      await collection.delete({ ids: stale.slice(i, i + 500) });
+    }
 
-    const total = await collection.countDocuments();
-    console.log(
-      `Success! Stored ${total} documents (${vectors[0].length} dimensions each) in ` +
-        `${process.env.DB_NAME}.${process.env.COLLECTION_NAME}. Refresh MongoDB Compass to view them.`
-    );
+    const total = await collection.count();
+    console.log(`Success! Stored ${total} company-knowledge records (${vectors[0].length} dimensions) in Chroma collection "${collectionName}".`);
+    console.log("The original MongoDB database was not modified.");
   } catch (err) {
     console.error("Ingestion error:", err);
     process.exitCode = 1;
-  } finally {
-    await client.close();
   }
 }
 

@@ -1,0 +1,12 @@
+
+services:
+  chromadb:
+    image: chromadb/chroma:1.5.3
+    container_name: 4sightai-chromadb
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./chroma-data:/data
+    restart: unless-stopped
+    healthcheck:
+      disable: true

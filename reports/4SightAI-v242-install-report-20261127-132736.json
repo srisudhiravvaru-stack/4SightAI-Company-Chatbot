@@ -1,0 +1,25 @@
+﻿{
+    "patch":  "4SightAI v2.4.2 Extraction Quality Engine (Shadow Mode)",
+    "version":  "2.4.2",
+    "status":  "failed_preflight_or_no_changes",
+    "project_root":  "C:\\Users\\HP\\company-chatbot",
+    "started_at":  "2026-11-27T13:27:36.2078589+05:30",
+    "finished_at":  "2026-11-27T13:27:36.2578538+05:30",
+    "changed_existing_files":  [
+
+                               ],
+    "created_files":  [
+
+                      ],
+    "backup_root":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v242-20261127-132736",
+    "rollback_script":  null,
+    "test_results":  {
+                         "failure":  "Baseline hash mismatch for server/orchestrator.js. Expected 38d17b9bd0a867594ca7def9bec87610337b67a56981a35d26ad977e41e4f4b6; found 76eb88fa425cff053873150de4611b9bd2532364f3dbbe54b4bffa3c57e96fa0. No project files changed. Review the file before patching."
+                     },
+    "opencv_available":  null,
+    "python_ocr_wrappers_available":  null,
+    "tesseract_executable_available":  null,
+    "warnings":  [
+
+                 ]
+}

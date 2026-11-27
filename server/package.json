@@ -1,11 +1,15 @@
 {
   "name": "server",
   "version": "1.0.0",
-  "description": "",
+  "description": "4SightAI backend with ChromaDB vector retrieval",
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node index.js",
+    "ingest:company": "node ingest.js",
+    "ingest:nasa": "node nasa/ingest-nasa.js",
+    "migrate:chroma": "node migrate-bson-to-chroma.js",
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",
@@ -13,11 +17,12 @@
   "dependencies": {
     "@google/genai": "^3.2.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "bson": "^7.0.0",
+    "chromadb": "3.5.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
-    "mongodb": "^7.9.0",
     "openai": "^7.57.0",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   }
 }

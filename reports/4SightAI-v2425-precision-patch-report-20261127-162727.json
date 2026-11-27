@@ -1,0 +1,30 @@
+﻿{
+    "patch":  "4SightAI v2.4.2.5 Figure, Equation Label \u0026 Audit Integrity Patch",
+    "version":  "2.4.2.5",
+    "status":  "installed",
+    "started_at":  "2026-11-27T16:27:27.7106967+05:30",
+    "finished_at":  "2026-11-27T16:28:46.2908468+05:30",
+    "project_root":  "C:\\Users\\HP\\company-chatbot",
+    "backup_path":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2425-20261127-162727",
+    "rollback_script":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2425-20261127-162727\\Rollback-4SightAI-v2.4.2.5.ps1",
+    "changed_files":  [
+                          "scientific-pdf-service/app/quality_engine.py"
+                      ],
+    "created_files":  [
+                          "scientific-pdf-service/tests/test_precision_patch_v2425.py"
+                      ],
+    "baseline_sha256":  {
+                            "scientific-pdf-service/app/quality_engine.py":  "253f59a4cce3fd9609621297ae475c3116fdcbea16fcc7530760319ead0baa41",
+                            "scientific-pdf-service/app/quality_api.py":  "3d0f1ffacc4aff1a29f813a2fe5c0e2cda30e432658a9e6a12ee98a52352371c"
+                        },
+    "installed_engine_sha256":  "ee284efbf841cefde629d1ede1c7e8f1f9ccab732a281eacdfa6fb9a393b50a1",
+    "payload_sha256":  "69f1472bccd122736985daf41c5f65ccc981571d0b8f5443ec4833922a8a53f5",
+    "test_results":  {
+                         "python_compile_exit_code":  0,
+                         "python_pytest_exit_code":  0
+                     },
+    "warnings":  [
+
+                 ],
+    "report_path":  "C:\\Users\\HP\\company-chatbot\\reports\\4SightAI-v2425-precision-patch-report-20261127-162727.json"
+}

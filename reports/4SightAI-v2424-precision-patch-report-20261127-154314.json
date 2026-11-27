@@ -1,0 +1,30 @@
+﻿{
+    "patch":  "4SightAI v2.4.2.4 Incremental Extraction Precision Patch",
+    "version":  "2.4.2.4",
+    "status":  "installed",
+    "started_at":  "2026-11-27T15:43:14.3634195+05:30",
+    "finished_at":  "2026-11-27T15:44:47.0867624+05:30",
+    "project_root":  "C:\\Users\\HP\\company-chatbot",
+    "backup_path":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2424-20261127-154314",
+    "rollback_script":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2424-20261127-154314\\Rollback-4SightAI-v2.4.2.4.ps1",
+    "changed_files":  [
+                          "scientific-pdf-service/app/quality_engine.py"
+                      ],
+    "created_files":  [
+                          "scientific-pdf-service/tests/test_precision_patch_v2424.py"
+                      ],
+    "baseline_sha256":  {
+                            "scientific-pdf-service/app/quality_engine.py":  "b10a3631637b746fa36e61a688efeb1e3baf078b1ff6b2767554f634ba245979",
+                            "scientific-pdf-service/app/quality_api.py":  "3d0f1ffacc4aff1a29f813a2fe5c0e2cda30e432658a9e6a12ee98a52352371c"
+                        },
+    "installed_engine_sha256":  "253f59a4cce3fd9609621297ae475c3116fdcbea16fcc7530760319ead0baa41",
+    "payload_sha256":  "11031f082d2c12cd8c57254ff6b5b99852bcb9570d4d8887edc218bab386b53b",
+    "test_results":  {
+                         "python_compile_exit_code":  0,
+                         "python_pytest_exit_code":  0
+                     },
+    "warnings":  [
+
+                 ],
+    "report_path":  "C:\\Users\\HP\\company-chatbot\\reports\\4SightAI-v2424-precision-patch-report-20261127-154314.json"
+}

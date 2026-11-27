@@ -1,0 +1,43 @@
+﻿{
+    "patch":  "4SightAI v2.3.5 PDF table extraction patch",
+    "version":  "2.3.5",
+    "status":  "installed",
+    "startedAt":  "2026-11-27T00:30:19.6735229+05:30",
+    "finishedAt":  "2026-11-27T00:30:40.3583595+05:30",
+    "projectRoot":  "C:\\Users\\HP\\company-chatbot",
+    "backupDirectory":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v235-20261127-003019",
+    "changedFiles":  [
+                         "scientific-pdf-service/app/extract.py",
+                         "scientific-pdf-service/app/main.py",
+                         "scientific-pdf-service/app/schemas.py"
+                     ],
+    "createdFiles":  [
+                         "scientific-pdf-service/tests/test_caption_anchored_tables.py"
+                     ],
+    "tests":  [
+                  {
+                      "name":  "Python compile check",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v235-20261127-003019\\test-logs\\python-compile.log",
+                      "stdout":  "",
+                      "stderr":  ""
+                  },
+                  {
+                      "name":  "Scientific PDF service pytest",
+                      "status":  "passed",
+                      "exitCode":  0,
+                      "log":  "C:\\Users\\HP\\company-chatbot\\backups\\reliability-v235-20261127-003019\\test-logs\\python-pytest.log",
+                      "stdout":  "...............                                                          [100%]\r\n============================== warnings summary ===============================\r\n.venv\\Lib\\site-packages\\starlette\\testclient.py:37\r\n  C:\\Users\\HP\\company-chatbot\\scientific-pdf-service\\.venv\\Lib\\site-packages\\starlette\\testclient.py:37: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.\r\n    _PortalFactoryType = typing.Callable[[], typing.ContextManager[anyio.abc.BlockingPortal]]\r\n\r\n\u003cfrozen importlib._bootstrap\u003e:488\r\n\u003cfrozen importlib._bootstrap\u003e:488\r\n  \u003cfrozen importlib._bootstrap\u003e:488: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute\r\n\r\n\u003cfrozen importlib._bootstrap\u003e:488\r\n\u003cfrozen importlib._bootstrap\u003e:488\r\n  \u003cfrozen importlib._bootstrap\u003e:488: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute\r\n\r\n\u003cfrozen importlib._bootstrap\u003e:488\r\n  \u003cfrozen importlib._bootstrap\u003e:488: DeprecationWarning: builtin type swigvarlink has no __module__ attribute\r\n\r\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\r\n15 passed, 6 warnings in 18.63s\r\n",
+                      "stderr":  "sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute\r\n"
+                  }
+              ],
+    "failure":  "",
+    "rollbackCompleted":  true,
+    "notes":  [
+                  "Only three PDF-service Python files are replaced and one focused regression test is added.",
+                  "No .env, credentials, MongoDB data, client files, Node files, node_modules, .venv, or PDF datasets are modified.",
+                  "New tables remain pending visual verification; OCR alternatives do not silently replace source text.",
+                  "Restart the Python Uvicorn service after installation to load the updated code. The Node server does not require a restart for this patch."
+              ]
+}

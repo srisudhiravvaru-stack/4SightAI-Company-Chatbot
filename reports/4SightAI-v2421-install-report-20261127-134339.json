@@ -1,0 +1,37 @@
+﻿{
+    "patch":  "4SightAI v2.4.2.1 User-Source Compatible Extraction Quality Engine",
+    "version":  "2.4.2.1",
+    "status":  "failed_rolled_back",
+    "project_root":  "C:\\Users\\HP\\company-chatbot",
+    "started_at":  "2026-11-27T13:43:39.4841758+05:30",
+    "finished_at":  "2026-11-27T13:43:45.6842101+05:30",
+    "changed_existing_files":  [
+                                   "server/orchestrator.js",
+                                   "server/nasa-native/index.js",
+                                   "scientific-pdf-service/app/main.py",
+                                   "scientific-pdf-service/requirements.txt"
+                               ],
+    "created_files":  [
+                          "scientific-pdf-service/app/quality_engine.py",
+                          "scientific-pdf-service/app/quality_api.py",
+                          "scientific-pdf-service/app/quality_chunk_worker_v242.py",
+                          "scientific-pdf-service/tests/test_quality_engine_v242.py",
+                          "scientific-pdf-service/tests/test_quality_api_v242.py",
+                          "scientific-pdf-service/tests/test_installer_hook_v242.py",
+                          "scientific-pdf-service/tests/quality_native_extraction_v242.mjs",
+                          "scientific-pdf-service/tools/install_quality_v242.py",
+                          "scientific-pdf-service/tools/run_quality_audit_v242.py",
+                          "scientific-pdf-service/docs/QUALITY_V242_GUIDE.md"
+                      ],
+    "backup_root":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2421-20261127-134339",
+    "rollback_script":  "C:\\Users\\HP\\company-chatbot\\backups\\quality-v2421-20261127-134339\\Rollback-4SightAI-v2.4.2.1.ps1",
+    "test_results":  {
+                         "failure":  "Quality route integration failed with exit code Installed additive v2.4.2 quality routes and dependency declarations. 0"
+                     },
+    "opencv_available":  true,
+    "python_ocr_wrappers_available":  true,
+    "tesseract_executable_available":  true,
+    "warnings":  [
+
+                 ]
+}

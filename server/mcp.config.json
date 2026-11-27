@@ -1,9 +1,26 @@
 {
-  "mcpServers": {
-    "company-tools": {
-      "command": "node",
-      "args": ["mcp-servers/company-tools.js"],
-      "allowedTools": ["current_time", "calculate"]
-    }
-  }
+    "mcpServers":  {
+                       "company-tools":  {
+                                             "command":  "node",
+                                             "args":  [
+                                                          "mcp-servers/company-tools.js"
+                                                      ],
+                                             "allowedTools":  [
+                                                                  "current_time",
+                                                                  "calculate"
+                                                              ]
+                                         },
+                       "nasa-research":  {
+                                             "command":  "node",
+                                             "args":  [
+                                                          "nasa/nasa-mcp-server.js"
+                                                      ],
+                                             "cwd":  ".",
+                                             "allowedTools":  [
+                                                                  "search_nasa_papers",
+                                                                  "get_nasa_paper_passages",
+                                                                  "list_nasa_papers"
+                                                              ]
+                                         }
+                   }
 }

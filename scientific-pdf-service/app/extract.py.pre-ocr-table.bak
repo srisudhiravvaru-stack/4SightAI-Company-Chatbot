@@ -1,0 +1,222 @@
+from __future__ import annotations
+import hashlib, json, re, uuid
+from pathlib import Path
+from typing import Any
+import fitz
+import pdfplumber
+from .config import OCR_ENABLED, TESSERACT_CMD, RENDER_DPI, IMAGE_DIR
+from .schemas import PageInfo, StructuredTable, TableCell, EquationCandidate, FigureCandidate
+
+PRINTED_PAGE_RE = re.compile(r"(?im)^\s*(?:page\s+)?([ivxlcdm]+|\d{1,4})\s*$")
+TABLE_CAPTION_RE = re.compile(r"(?im)^\s*Table\s+[\w.-]+[^\n]{0,180}")
+FIGURE_CAPTION_RE = re.compile(r"(?im)^\s*(?:Fig(?:ure)?\.?)\s*[\w.-]+[^\n]{0,240}")
+EQ_RE = re.compile(r"(?m)(?:\(\s*\d+(?:\.\d+)*\s*\)\s*)?[^\n]{0,100}(?:=|≈|≡|∝)[^\n]{2,180}")
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def printed_page_candidate(text: str) -> str | None:
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    # Only accept a clear standalone page label near the first/last few lines.
+    for line in (lines[:3] + lines[-3:]):
+        m = PRINTED_PAGE_RE.fullmatch(line)
+        if m:
+            return m.group(1)
+    return None
+
+def inspect_pdf(path: Path, document_id: str, digest: str) -> dict:
+    pages = []
+    warnings = []
+    with fitz.open(path) as doc:
+        for i, page in enumerate(doc):
+            text = page.get_text("text") or ""
+            images = page.get_images(full=True)
+            likely_scanned = len(text.strip()) < 35 and bool(images)
+            pages.append(PageInfo(
+                page_index=i,
+                pdf_page_number=i + 1,
+                printed_page_number=printed_page_candidate(text),
+                text_chars=len(text.strip()),
+                likely_scanned=likely_scanned,
+                rotation=page.rotation,
+                width_pt=round(page.rect.width, 2),
+                height_pt=round(page.rect.height, 2),
+            ).model_dump())
+    if any(p["likely_scanned"] for p in pages):
+        warnings.append("Some pages appear image-based; OCR may be required.")
+    return {
+        "document_id": document_id, "filename": path.name, "sha256": digest,
+        "page_count": len(pages), "pages": pages, "status": "inspected",
+        "warnings": warnings,
+    }
+
+def _bbox_list(bbox):
+    if not bbox:
+        return None
+    try:
+        return [round(float(v), 2) for v in bbox]
+    except Exception:
+        return None
+
+def _caption_for_page(text: str, kind: str) -> str | None:
+    regex = TABLE_CAPTION_RE if kind == "table" else FIGURE_CAPTION_RE
+    m = regex.search(text or "")
+    return m.group(0).strip() if m else None
+
+def _table_from_matrix(matrix, document_id, filename, page_index, printed, method, bbox, raw_text):
+    cleaned = [[("" if c is None else str(c).strip()) for c in row] for row in (matrix or [])]
+    cleaned = [r for r in cleaned if any(x for x in r)]
+    if not cleaned:
+        return None
+    width = max(len(r) for r in cleaned)
+    cleaned = [r + [""] * (width-len(r)) for r in cleaned]
+    # Keep the first row as candidate headers, never infer/rename columns.
+    headers = cleaned[0]
+    rows = cleaned[1:]
+    cells = []
+    for ri, row in enumerate(cleaned):
+        for ci, value in enumerate(row):
+            cells.append(TableCell(row_index=ri, column_index=ci, text=value).model_dump())
+    nonempty = sum(bool(c.strip()) for row in cleaned for c in row)
+    total = max(1, len(cleaned) * width)
+    confidence = min(0.99, max(0.35, 0.55 + 0.4 * nonempty / total))
+    warnings = ["Header row is a candidate; verify against page image."]
+    if any(re.search(r"\b(?:continued|cont'd)\b", x, re.I) for x in headers):
+        warnings.append("Possible continued table; cross-page merge not automatic.")
+    return StructuredTable(
+        table_id=str(uuid.uuid4()),
+        document_id=document_id, filename=filename,
+        page_index=page_index, pdf_page_number=page_index+1,
+        printed_page_number=printed, extraction_method=method,
+        confidence=round(confidence, 2), status="candidate_requires_visual_verification",
+        bbox=_bbox_list(bbox), caption=_caption_for_page(raw_text, "table"),
+        headers=headers, rows=rows, cells=cells, raw_text=raw_text,
+        warnings=warnings,
+    ).model_dump()
+
+def extract_tables(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:
+    output = []
+    with fitz.open(path) as doc:
+        indices = [page_index] if page_index is not None else list(range(len(doc)))
+        for i in indices:
+            if i < 0 or i >= len(doc):
+                continue
+            page = doc[i]
+            text = page.get_text("text") or ""
+            found = False
+            # PyMuPDF's native table finder is preferred for vector/text tables.
+            try:
+                finder = page.find_tables()
+                for table in finder.tables:
+                    matrix = table.extract()
+                    item = _table_from_matrix(
+                        matrix, document_id, path.name, i,
+                        printed_page_candidate(text), "pymupdf-find-tables",
+                        getattr(table, "bbox", None), text
+                    )
+                    if item:
+                        output.append(item); found = True
+            except Exception:
+                pass
+            # pdfplumber fallback; do not deduplicate by guessing content equivalence.
+            if not found:
+                try:
+                    with pdfplumber.open(path) as pdf:
+                        p = pdf.pages[i]
+                        for table in p.extract_tables() or []:
+                            item = _table_from_matrix(
+                                table, document_id, path.name, i,
+                                printed_page_candidate(text), "pdfplumber",
+                                None, text
+                            )
+                            if item:
+                                output.append(item); found = True
+                except Exception:
+                    pass
+            if not found:
+                # Report a table-like caption candidate rather than fabricate cells.
+                caption = _caption_for_page(text, "table")
+                if caption:
+                    output.append(StructuredTable(
+                        table_id=str(uuid.uuid4()), document_id=document_id,
+                        filename=path.name, page_index=i, pdf_page_number=i+1,
+                        printed_page_number=printed_page_candidate(text),
+                        extraction_method="caption-only-no-structured-grid",
+                        confidence=0.2, status="table_detected_structure_not_recovered",
+                        caption=caption, raw_text=text[:4000],
+                        warnings=["No reliable row/column structure recovered. Inspect page image or run OCR/table recognition."]
+                    ).model_dump())
+    return output
+
+def extract_equations(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:
+    out = []
+    with fitz.open(path) as doc:
+        indices = [page_index] if page_index is not None else list(range(len(doc)))
+        for i in indices:
+            if i < 0 or i >= len(doc):
+                continue
+            page = doc[i]
+            text = page.get_text("text") or ""
+            seen = set()
+            for m in EQ_RE.finditer(text):
+                raw = re.sub(r"\s+", " ", m.group(0)).strip()
+                if len(raw) < 5 or raw in seen:
+                    continue
+                seen.add(raw)
+                num = re.search(r"\(\s*(\d+(?:\.\d+)*)\s*\)", raw)
+                out.append(EquationCandidate(
+                    equation_id=str(uuid.uuid4()), document_id=document_id,
+                    filename=path.name, page_index=i, pdf_page_number=i+1,
+                    printed_page_number=printed_page_candidate(text),
+                    raw_text=raw, equation_number=num.group(1) if num else None,
+                    confidence=0.45,
+                ).model_dump())
+    return out
+
+def extract_figures(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:
+    out = []
+    with fitz.open(path) as doc:
+        indices = [page_index] if page_index is not None else list(range(len(doc)))
+        for i in indices:
+            text = doc[i].get_text("text") or ""
+            for m in FIGURE_CAPTION_RE.finditer(text):
+                out.append(FigureCandidate(
+                    figure_id=str(uuid.uuid4()), document_id=document_id,
+                    filename=path.name, page_index=i, pdf_page_number=i+1,
+                    printed_page_number=printed_page_candidate(text),
+                    caption=m.group(0).strip(), bbox=None,
+                ).model_dump())
+    return out
+
+def render_page(path: Path, document_id: str, page_index: int) -> Path:
+    with fitz.open(path) as doc:
+        if page_index < 0 or page_index >= len(doc):
+            raise IndexError("page_index outside document")
+        pix = doc[page_index].get_pixmap(dpi=RENDER_DPI, alpha=False)
+        target = IMAGE_DIR / f"{document_id}-page-{page_index}.png"
+        pix.save(target)
+        return target
+
+def ocr_page(path: Path, page_index: int) -> dict:
+    if not OCR_ENABLED:
+        return {"status": "disabled", "text": "", "warning": "Set P2_OCR_ENABLED=true to enable optional Tesseract OCR."}
+    try:
+        import pytesseract
+        from PIL import Image
+        if TESSERACT_CMD:
+            pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+        with fitz.open(path) as doc:
+            pix = doc[page_index].get_pixmap(dpi=RENDER_DPI, alpha=False)
+            img_path = IMAGE_DIR / f"ocr-temp-{uuid.uuid4()}.png"
+            pix.save(img_path)
+        try:
+            text = pytesseract.image_to_string(Image.open(img_path))
+        finally:
+            img_path.unlink(missing_ok=True)
+        return {"status": "ocr_candidate", "text": text, "warning": "OCR output requires visual verification."}
+    except Exception as e:
+        return {"status": "unavailable", "text": "", "warning": str(e)}

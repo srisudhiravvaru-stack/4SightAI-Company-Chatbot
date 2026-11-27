@@ -47,6 +47,17 @@ const PROVIDERS = {
     keyEnv: ["NVIDIA_API_KEY"],
     baseURL: process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1",
   },
+  // OpenRouter is an additional chat provider. It uses the existing OpenAI SDK.
+  openrouter: {
+    keyEnv: ["OPENROUTER_API_KEY"],
+    baseURL: "https://openrouter.ai/api/v1",
+    defaultHeaders: {
+      ...(process.env.OPENROUTER_HTTP_REFERER
+        ? { "HTTP-Referer": process.env.OPENROUTER_HTTP_REFERER }
+        : {}),
+      "X-OpenRouter-Title": process.env.OPENROUTER_APP_TITLE || "4SightAI",
+    },
+  },
   huggingface: {
     keyEnv: ["HF_TOKEN", "HUGGINGFACE_API_KEY"],
     baseURL: process.env.HF_BASE_URL || "https://router.huggingface.co/v1",
@@ -61,7 +72,13 @@ const PROVIDERS = {
 export const clients = {};
 for (const [name, p] of Object.entries(PROVIDERS)) {
   const apiKey = p.keyEnv.map((k) => (process.env[k] || "").trim()).find(Boolean);
-  if (apiKey && p.baseURL) clients[name] = new OpenAI({ apiKey, baseURL: p.baseURL });
+  if (apiKey && p.baseURL) {
+    clients[name] = new OpenAI({
+      apiKey,
+      baseURL: p.baseURL,
+      ...(p.defaultHeaders ? { defaultHeaders: p.defaultHeaders } : {}),
+    });
+  }
 }
 
 // IDs from the environment variable (comma separated) or the built-in defaults.
@@ -97,6 +114,13 @@ export const ALL_MODELS = {
     "groq",
     idsFrom("GROQ_FAST_MODEL", ["openai/gpt-oss-20b"]),
     "Very fast. Best for simple lookups, short answers, summaries and formatting."
+  ),
+  // Keep OpenRouter immediately after Groq in the registry so it is reached early
+  // by the orchestrator's existing provider fallback order.
+  openrouter_fallback: model(
+    "openrouter",
+    idsFrom("OPENROUTER_MODEL", ["openrouter/auto"]),
+    "Cross-provider fallback for Groq outages, rate limits and temporary provider failures. Model selection and pricing depend on OPENROUTER_MODEL."
   ),
   // NVIDIA retires hosted models from time to time (meta/llama-3.3-70b-instruct ended on
   // 2026-08-26), so several candidates are listed; the first one that exists is used.
@@ -156,7 +180,7 @@ export const MODELS = Object.fromEntries(
 );
 if (!Object.keys(MODELS).length) {
   throw new Error(
-    "No usable model. Set at least one of GROQ_API_KEY, GEMINI_API_KEY, NVIDIA_API_KEY, HF_TOKEN " +
+    "No usable model. Set at least one of GROQ_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, NVIDIA_API_KEY, HF_TOKEN " +
       "in .env, and check DISABLED_MODELS."
   );
 }
