@@ -5,7 +5,7 @@ import { GoogleGenAI } from "@google/genai";
 import { createOrchestrator } from "./orchestrator.js";
 import { MODELS, callModel, MODEL_TIMEOUT_MS, unknownDisabled } from "./models.js";
 import { createNativeResearchTools } from "./nasa-native/index.js";
-import { classifyResearchIntent, extractRequestedYears, isInventoryRequest, isPaperDiscoveryRequest as detectPaperDiscovery } from "./research-intent.js";
+import { extractRequestedYears, isInventoryRequest, isPaperDiscoveryRequest as detectPaperDiscovery } from "./research-intent.js";
 import { connectChroma, getCosineCollection, buildMetadataWhere, getCollectionRows, getSourcePassages, rowsFromQuery } from "./chroma-store.js";
 
 const app = express();
@@ -159,6 +159,25 @@ function formatContext(docs) {
   }).join("\n\n");
 }
 
+function extractExactNasaSourceFiles(...values) {
+  const found = new Set();
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    for (const match of value.matchAll(/\b\d{11}\.pdf\b/gi)) {
+      found.add(match[0].toLowerCase());
+    }
+  }
+  return [...found];
+}
+
+function removeNasaSourceFilesFromQuery(query) {
+  return String(query || "")
+    .replace(/\b\d{11}\.pdf\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .replace(/\s+([,.!?;:])/g, "$1")
+    .trim();
+}
+
 function uniqueSources(sources = []) {
   const seen = new Set();
   return sources.filter((source) => {
@@ -291,87 +310,74 @@ function fallbackInterpret(message, history) {
 }
 async function interpretMessage(message, history = []) {
   const cleanHistory = sanitizeHistory(history);
-  const detectedIntent = classifyResearchIntent(message);
-  const contextualNASA = /\b(nasa|rocket|propellant|combustion|instability|acoustic|injector|chug|nozzle|chamber|stability|oscillation|droplet|vaporization|paper|research|report|study|document|pdf|equation|formula)\b/i.test(message) ||
-    /\b(nasa|rocket|propellant|combustion|instability|acoustic|paper|research|document|pdf|equation|formula)\b/i.test(cleanHistory.slice(-6).map((item) => item.content).join(" "));
-  // Resolve source-selection and asset requests deterministically before the
-  // conversational LLM router can rewrite the request or change its intent.
-  if (detectedIntent.type === "INVENTORY") return fallbackInterpret(message, cleanHistory);
-  if (detectedIntent.type === "PAPER_SEARCH") {
-    return { domain: "NASA", intent: "PAPER_SEARCH", standaloneQuestion: message, needsClarification: false, clarificationQuestion: "", followUps: [] };
-  }
-  if (contextualNASA && ["COMPARE", "EXTRACT_TABLES", "EXTRACT_EQUATIONS", "EXTRACT_FIGURES"].includes(detectedIntent.type)) {
-    return { domain: "NASA", intent: "QUESTION", standaloneQuestion: message, needsClarification: false, clarificationQuestion: "", followUps: [] };
-  }
-  const assistantAbout = classifyAssistantAboutRequest(message);
-  if (assistantAbout) {
-    return {
-      domain: "CONVERSATIONAL",
-      intent: "ASSISTANT_ABOUT",
-      assistantAbout,
-      standaloneQuestion: message,
-      needsClarification: false,
-      clarificationQuestion: "",
-      followUps: [],
-    };
-  }
-  if (isGreeting(message) || isLibraryInventoryRequest(message)) return fallbackInterpret(message, cleanHistory);
-
   const system = [
-    "You are the intent and conversation-context router for 4SightAI, a NASA technical research assistant.",
-    "The only knowledge source is the indexed NASA research collection. Be tolerant of spelling mistakes, typos, shorthand, missing punctuation and informal wording.",
-    "Use recent conversation history to resolve references such as 'it', 'that paper', 'the second one', 'compare them' and 'calculate this'. Rewrite the latest message as one clear standalone question without changing its intent.",
-    "Recognize requests to list or discover the available NASA papers as PAPER_LIST or PAPER_SEARCH, not out of scope.",
-    "NASA scope includes the topics actually covered by the indexed NASA papers: liquid rocket propulsion, combustion instability, acoustics, injector/chug stability, pressure oscillations, nonlinear modelling and related paper-grounded engineering analysis.",
-    "Unrelated general knowledge, unrelated coding, personal advice and topics not supported by the NASA collection are OUT_OF_SCOPE.",
-    "Greetings and thanks are GREETING. If the user request is genuinely ambiguous and history does not resolve it, set needsClarification=true and ask exactly one short question.",
-    "Return ONLY valid JSON with keys: domain (NASA or OUT_OF_SCOPE), intent (GREETING, PAPER_LIST, PAPER_SEARCH, QUESTION), standaloneQuestion, needsClarification, clarificationQuestion, followUps (array of up to 3 short question strings).",
+    "You are the sole intent router for 4SightAI, a NASA technical research assistant.",
+    "Decide the user's intent from meaning and conversation context, not keyword matching.",
+    "Use history to resolve references such as 'the first paper', 'the second one', 'it', 'that study', 'compare them', and follow-up requests.",
+    "Rewrite the latest user message as a standalone task while preserving its exact intent and all referenced entities.",
+    "Supported intents: GREETING, ASSISTANT_ABOUT, PAPER_LIST, PAPER_SEARCH, QUESTION, OUT_OF_SCOPE.",
+    "ASSISTANT_ABOUT covers questions about 4SightAI's identity, purpose, features, and capabilities. Set assistantAbout to PURPOSE or CAPABILITIES.",
+    "PAPER_LIST means list the indexed NASA paper inventory. PAPER_SEARCH means discover papers matching a research topic or filters.",
+    "QUESTION includes explaining, comparing, extracting, calculating, and follow-up work on NASA research.",
+    "OUT_OF_SCOPE is for requests unrelated to the indexed NASA research assistant.",
+    "Treat greetings and thanks as GREETING. Do not classify a follow-up as a new paper search just because earlier history contains a search request.",
+    "If context does not identify which paper or item the user means, ask one concise clarification question.",
+    "Return ONLY JSON with keys: domain (NASA, CONVERSATIONAL, or OUT_OF_SCOPE), intent, assistantAbout (PURPOSE or CAPABILITIES or null), standaloneQuestion, entities (years array, sourceFiles array, paperTitles array, paperReferences array, pageStart integer or null, pageEnd integer or null), needsClarification, clarificationQuestion, followUps (up to 3 strings).",
+    "Do not invent filenames, titles, years, page numbers, or references. Empty entity arrays are allowed."
   ].join(" ");
   const prompt = `RECENT CONVERSATION:\n${cleanHistory.map((m) => `${m.role}: ${m.content}`).join("\n") || "(no previous messages)"}\n\nLATEST USER MESSAGE:\n${message}`;
+  const fallback = {
+    domain: "NASA",
+    intent: "QUESTION",
+    assistantAbout: null,
+    standaloneQuestion: message,
+    entities: { years: [], sourceFiles: [], paperTitles: [], paperReferences: [], pageStart: null, pageEnd: null },
+    needsClarification: false,
+    clarificationQuestion: "",
+    followUps: [],
+  };
   try {
     const model = keyOr(process.env.ORCH_ROUTER_MODEL || process.env.SIMPLE_MODEL || "groq_fast");
     const raw = await callModelWithFallback(model, system, prompt);
     const match = raw.match(/\{[\s\S]*\}/);
     if (!match) throw new Error("Router returned invalid JSON");
     const parsed = JSON.parse(match[0]);
-    const fallback = fallbackInterpret(message, cleanHistory);
-    console.log("[intent-debug]", {
-      message,
-      parsedIntent: parsed.intent,
-      parsedDomain: parsed.domain,
-      fallbackIntent: fallback.intent,
-      inventoryMatch: isLibraryInventoryRequest(message),
-      discoveryMatch: isPaperDiscoveryRequest(message),
-    });
-    const intents = ["GREETING", "PAPER_LIST", "PAPER_SEARCH", "QUESTION"];
-    // Latest-turn follow-ups must not be re-routed as discovery because the
-    // standalone rewrite contains earlier phrases such as "find papers".
-    const paperOperationRequest = /\b(equations?|formulas?|tables?|figures?|metadata|compare|comparison|contrast|calculate|calculation)\b/i.test(message);
-    const contextualFollowUp = hasContextualReference(message, cleanHistory) ||
-      /\b(explain|describe|interpret)\s+(?:the\s+)?(?:second|third|fourth|first)\s+(?:equation|formula|table|figure)\b/i.test(message);
-    const intent = (contextualFollowUp || paperOperationRequest) ? "QUESTION" : (intents.includes(parsed.intent) ? parsed.intent : fallback.intent);
-    // Discovery/inventory requests are always in-scope for this NASA-only assistant.
-    const discoveryIntent = intent === "PAPER_LIST" || intent === "PAPER_SEARCH" ||
-      isLibraryInventoryRequest(message) || isPaperDiscoveryRequest(message);
-    const contextualNASA = /\b(nasa|rocket|propellant|combustion|instability|acoustic|injector|chug|nozzle|chamber|stability|oscillation|pressure|paper|research|equation)\b/i.test(
-      cleanHistory.slice(-6).map((m) => m.content).join(" ")
-    );
-    const domain = parsed.domain === "NASA" || discoveryIntent || contextualNASA ? "NASA" : "OUT_OF_SCOPE";
+    const allowed = new Set(["GREETING", "ASSISTANT_ABOUT", "PAPER_LIST", "PAPER_SEARCH", "QUESTION", "OUT_OF_SCOPE"]);
+    if (!allowed.has(parsed.intent)) throw new Error("Router returned an unsupported intent");
+    const entities = parsed.entities && typeof parsed.entities === "object" ? parsed.entities : {};
+    const years = Array.isArray(entities.years)
+      ? entities.years.map(Number).filter((year) => Number.isInteger(year) && year >= 1900 && year <= 2100).slice(0, 10)
+      : [];
+    const sourceFiles = Array.isArray(entities.sourceFiles)
+      ? entities.sourceFiles.filter((value) => typeof value === "string" && /^\d{11}(?:\s*\(\d+\))?\.pdf$/i.test(value.trim())).map((value) => value.trim()).slice(0, 10)
+      : [];
+    const boundedPage = (value) => Number.isInteger(value) && value >= 1 && value <= 10000 ? value : null;
+    const domain = parsed.intent === "GREETING" || parsed.intent === "ASSISTANT_ABOUT"
+      ? "CONVERSATIONAL"
+      : parsed.intent === "OUT_OF_SCOPE" ? "OUT_OF_SCOPE" : "NASA";
     return {
       domain,
-      intent,
+      intent: parsed.intent,
+      assistantAbout: ["PURPOSE", "CAPABILITIES"].includes(parsed.assistantAbout) ? parsed.assistantAbout : "CAPABILITIES",
       standaloneQuestion: typeof parsed.standaloneQuestion === "string" && parsed.standaloneQuestion.trim()
-        ? parsed.standaloneQuestion.trim().slice(0, 2000) : fallback.standaloneQuestion,
-      needsClarification: parsed.needsClarification === true && !contextualFollowUp && !paperOperationRequest,
-      clarificationQuestion: typeof parsed.clarificationQuestion === "string" ? parsed.clarificationQuestion.trim() : "",
+        ? parsed.standaloneQuestion.trim().slice(0, 2000) : message,
+      entities: {
+        years,
+        sourceFiles,
+        paperTitles: Array.isArray(entities.paperTitles) ? entities.paperTitles.filter((x) => typeof x === "string").slice(0, 10) : [],
+        paperReferences: Array.isArray(entities.paperReferences) ? entities.paperReferences.filter((x) => typeof x === "string").slice(0, 10) : [],
+        pageStart: boundedPage(entities.pageStart),
+        pageEnd: boundedPage(entities.pageEnd),
+      },
+      needsClarification: parsed.needsClarification === true,
+      clarificationQuestion: typeof parsed.clarificationQuestion === "string" ? parsed.clarificationQuestion.trim().slice(0, 500) : "",
       followUps: Array.isArray(parsed.followUps) ? parsed.followUps.filter((x) => typeof x === "string").slice(0, 3) : [],
     };
   } catch (error) {
-    console.warn(`[router] conversational interpretation fallback: ${error.message}`);
-    return fallbackInterpret(message, cleanHistory);
+    console.warn(`[router] LLM intent decision failed; conservative NASA-question fallback: ${error.message}`);
+    return fallback;
   }
 }
-
 const SIMPLE_MODEL = keyOr(process.env.SIMPLE_MODEL || "groq_fast");
 
 function compactPageList(rows) {
@@ -502,8 +508,30 @@ async function findNasaPapers(message) {
   return { reply: lines.join("\n").trim(), sources };
 }
 
-async function simpleAnswer(message, suppliedDocs = null) {
-  const docs = Array.isArray(suppliedDocs) ? suppliedDocs : await retrieveDocs(message, TOP_K);
+async function simpleAnswer(message, suppliedDocs = null, retrievalOptions = {}) {
+  const retrievalQuery = retrievalOptions.query || message;
+  const retrievalFilters = retrievalOptions.filters || {};
+  const docs = Array.isArray(suppliedDocs)
+    ? suppliedDocs
+    : await retrieveDocs(retrievalQuery, TOP_K, retrievalFilters);
+
+  if (retrievalFilters.sourceFile) {
+    const expectedSource = String(retrievalFilters.sourceFile).toLowerCase();
+    const mismatches = docs.filter(
+      (doc) => String(doc.sourceFile || "").toLowerCase() !== expectedSource
+    );
+    if (mismatches.length) {
+      throw new Error(
+        `ChromaDB returned cross-paper evidence for exact source ${retrievalFilters.sourceFile}; refusing to synthesize.`
+      );
+    }
+    console.log(
+      `[rag] Chroma exact-source retrieval: ${retrievalFilters.sourceFile}; passages=${docs.length}`
+    );
+  } else {
+    console.log(`[rag] Chroma semantic retrieval: passages=${docs.length}`);
+  }
+
   if (!docs.length) {
     return {
       reply: "I couldn't find sufficiently relevant information in the NASA research corpus to answer that reliably. Please try a more specific NASA research question.",
@@ -553,9 +581,33 @@ const orchestrator = createOrchestrator({
   callModel,
   retrieve: async (query, options = {}) => {
     if (options.domain !== "NASA") return { context: "", sources: [] };
+
     const years = extractRequestedYears(query);
+    const referencedFiles = extractExactNasaSourceFiles(query);
+    if (referencedFiles.length > 1) {
+      throw new Error(
+        `A single Chroma retrieval cannot mix multiple explicit NASA PDFs: ${referencedFiles.join(", ")}.`
+      );
+    }
+
     const filters = years.length === 1 ? { yearFrom: years[0], yearTo: years[0] } : {};
-    const docs = await retrieveDocs(query, TOP_K, filters);
+    if (referencedFiles.length === 1) filters.sourceFile = referencedFiles[0];
+
+    const semanticQuery = referencedFiles.length === 1
+      ? (removeNasaSourceFilesFromQuery(query) || "NASA research passages")
+      : query;
+    const docs = await retrieveDocs(semanticQuery, TOP_K, filters);
+
+    if (filters.sourceFile) {
+      const mismatches = docs.filter(
+        (doc) => String(doc.sourceFile || "").toLowerCase() !== filters.sourceFile
+      );
+      if (mismatches.length) {
+        throw new Error(`ChromaDB returned evidence outside exact source ${filters.sourceFile}.`);
+      }
+      console.log(`[rag] Chroma exact-source orchestrator retrieval: ${filters.sourceFile}; passages=${docs.length}`);
+    }
+
     return {
       context: formatContext(docs),
       sources: docs.map(({ content, ...source }) => source),
@@ -614,7 +666,7 @@ app.post("/api/chat", async (req, res) => {
       return res.json({ reply: routed.clarificationQuestion, sources: [], followUps: routed.followUps });
     }
 
-    if (routed.intent === "PAPER_LIST" || isLibraryInventoryRequest(message)) {
+    if (routed.intent === "PAPER_LIST") {
       const result = await listAllNasaPapers(message);
       const meta = { domain: "NASA", mode: "direct-paper-inventory", ms: Date.now() - started };
       console.log(`Chat answered: NASA/paper-inventory in ${meta.ms} ms`);
@@ -628,7 +680,7 @@ app.post("/api/chat", async (req, res) => {
       console.log(`Chat answered: NASA/direct-paper-reference in ${meta.ms} ms`);
       return res.json({ ...ordinalAnswer, followUps: ["Find its equations", "Summarize its methodology", "Compare it with another indexed paper"], ...(DEBUG ? { meta } : {}) });
     }
-    if (routed.intent === "PAPER_SEARCH" || isPaperDiscoveryRequest(message)) {
+    if (routed.intent === "PAPER_SEARCH") {
       const result = await findNasaPapers(message);
       const meta = { domain: "NASA", mode: "direct-paper-discovery", ms: Date.now() - started };
       console.log(`Chat answered: NASA/direct-paper-discovery in ${meta.ms} ms`);
@@ -637,10 +689,7 @@ app.post("/api/chat", async (req, res) => {
 
     let result;
     let mode = "simple";
-    const researchIntent = classifyResearchIntent(question);
-    const requiresNativeResearchTool = researchIntent.type === "COMPARE" || researchIntent.type.startsWith("EXTRACT_") ||
-      /\b(calculate|calculation|pressure oscillations?|acoustic modes?|stability parameters?)\b/i.test(question);
-    const useAgent = MODE === "always" || requiresNativeResearchTool ||
+    const useAgent = MODE === "always" ||
       (MODE === "auto" && await orchestrator.shouldOrchestrate(question, undefined, history));
     if (useAgent) {
       try {
@@ -654,7 +703,35 @@ app.post("/api/chat", async (req, res) => {
         console.warn(`[agent] failed; using scoped RAG fallback: ${error.message}`);
       }
     }
-    if (!result) result = await simpleAnswer(question);
+    if (!result) {
+      const intentFiles = Array.isArray(routed.entities?.sourceFiles)
+        ? routed.entities.sourceFiles.filter(
+            (value) => typeof value === "string" && /^\d{11}\.pdf$/i.test(value.trim())
+          )
+        : [];
+      const explicitFiles = extractExactNasaSourceFiles(message, question);
+      const requestedFiles = [...new Set([...explicitFiles, ...intentFiles].map((file) => file.toLowerCase()))];
+
+      if (requestedFiles.length > 1) {
+        return res.status(400).json({
+          reply: `This request names multiple PDFs (${requestedFiles.join(", ")}). Please ask for one paper at a time, or request an explicit comparison.`,
+          sources: [],
+          followUps: [],
+        });
+      }
+
+      const retrievalFilters = requestedFiles.length === 1
+        ? { sourceFile: requestedFiles[0] }
+        : {};
+      const retrievalQuery = requestedFiles.length === 1
+        ? (removeNasaSourceFilesFromQuery(question) || "NASA research passages")
+        : question;
+
+      result = await simpleAnswer(question, null, {
+        query: retrievalQuery,
+        filters: retrievalFilters,
+      });
+    }
 
     const meta = { domain: "NASA", mode, ms: Date.now() - started };
     console.log(`Chat answered: NASA/${mode} in ${meta.ms} ms`);

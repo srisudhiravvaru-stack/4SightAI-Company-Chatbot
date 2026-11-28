@@ -1,0 +1,6 @@
+﻿C:\Users\HP\company-chatbot\scientific-pdf-service\app\extract.py:101: def _native_text_table_candidate(page, document_id, filename, page_index, printed, raw_text):
+C:\Users\HP\company-chatbot\scientific-pdf-service\app\extract.py:222: def _native_multicolumn_table_candidate(page, document_id, filename, page_index, printed, raw_text):
+C:\Users\HP\company-chatbot\scientific-pdf-service\app\extract.py:855: printed_page_number=printed, extraction_method="pymupdf-native-generic-column-anchors",
+C:\Users\HP\company-chatbot\scientific-pdf-service\app\extract.py:909: # Avoid expensive page.find_tables/pdfplumber scans on all 657 pages.
+C:\Users\HP\company-chatbot\scientific-pdf-service\app\extract.py:930: finder = page.find_tables()
+C:\Users\HP\company-chatbot\scientific-pdf-service\app\extract.py:982: def extract_tables(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:

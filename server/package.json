@@ -15,6 +15,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@chroma-core/default-embed": "0.1.9",
     "@google/genai": "^3.2.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "bson": "^7.0.0",

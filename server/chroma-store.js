@@ -1,38 +1,76 @@
 const DEFAULT_URL = "http://127.0.0.1:8000";
 const COSINE_SPACE = "cosine";
 
+export function parseChromaConnection(url = process.env.CHROMA_URL || DEFAULT_URL) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Invalid CHROMA_URL: ${url}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("CHROMA_URL must use http:// or https://.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Put Chroma credentials in CHROMA headers, not in the URL.");
+  }
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    throw new Error("CHROMA_URL must be an origin URL without a path, query, or fragment.");
+  }
+  return {
+    host: parsed.hostname,
+    port: Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)),
+    ssl: parsed.protocol === "https:",
+  };
+}
+
 export async function connectChroma(url = process.env.CHROMA_URL || DEFAULT_URL) {
-  // Lazy-load the SDK so the pure query/metadata helpers can be unit-tested
-  // without starting a Chroma service or resolving SDK runtime dependencies.
+  // The application creates embeddings with Gemini and always sends explicit
+  // queryEmbeddings/embeddings. Chroma is the vector store, not the embedder.
+  // Lazy-load the SDK so pure query/metadata helpers remain independently testable.
   const { ChromaClient } = await import("chromadb");
-  const client = new ChromaClient({ path: url });
+  const client = new ChromaClient(parseChromaConnection(url));
   await client.heartbeat();
   return client;
 }
+
+const EXTERNAL_VECTOR_EMBEDDING_FUNCTION = Object.freeze({
+  name: "4sightai-external-vectors-only",
+  async generate() {
+    throw new Error(
+      "4SightAI supplies embeddings explicitly. Use embeddings/queryEmbeddings; text embedding inside Chroma is disabled."
+    );
+  },
+});
 
 export async function getCosineCollection(client, name) {
   if (!name || typeof name !== "string") {
     throw new Error("A Chroma collection name is required.");
   }
 
-  const collection = await client.getOrCreateCollection({
+  // Collections are provisioned by the migration. Use getCollection rather than
+  // getOrCreateCollection, so a missing collection fails visibly instead of
+  // silently creating an empty collection.
+  // The explicit non-null embedding function prevents chromadb@3.5.0 from
+  // reconstructing the persisted DefaultEmbeddingFunction on the returned object.
+  const collection = await client.getCollection({
     name,
-    configuration: { hnsw: { space: COSINE_SPACE } },
+    embeddingFunction: EXTERNAL_VECTOR_EMBEDDING_FUNCTION,
   });
 
-  // Current Chroma versions expose index settings under `configuration`.
-  // The metadata fallback also recognises collections created by older clients.
-  const space = collection.configuration?.hnsw?.space ?? collection.metadata?.["hnsw:space"];
+  const space =
+    collection.configuration?.hnsw?.space ??
+    collection.metadata?.["hnsw:space"];
+
   if (space !== COSINE_SPACE) {
     throw new Error(
       `Chroma collection "${name}" uses ${space || "the default distance metric"}, not cosine. ` +
-      `Create a new collection with hnsw:space=cosine and migrate/reindex the embeddings before starting 4SightAI.`
+      "Do not recreate it automatically. Check the collection configuration and reindex only through the migration procedure."
     );
   }
 
   return collection;
 }
-
 export function buildMetadataWhere(filters = {}) {
   const clauses = [];
   if (Number.isInteger(filters.yearFrom)) clauses.push({ year: { $gte: filters.yearFrom } });

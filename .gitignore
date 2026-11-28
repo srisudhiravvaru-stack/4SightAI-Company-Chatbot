@@ -1,9 +1,16 @@
 
 # ==========================================
-# Python environments and caches
+# COMPANY CHATBOT + SCIENTIFIC PDF SERVICE
 # ==========================================
+
+# Dependencies
+**/node_modules/
+
+# Python environments
 **/.venv/
 **/venv/
+
+# Python caches
 **/__pycache__/
 **/.pytest_cache/
 **/.mypy_cache/
@@ -11,81 +18,69 @@
 *.pyc
 *.pyo
 
-# ==========================================
-# Backup directories and files
-# ==========================================
-**/backup_*/
-**/backups/
-**/*_backup_*
-
-# ==========================================
-# Generated vector database
-# ==========================================
-/server/chroma-data/
-
-# ==========================================
-# Generated archives
-# ==========================================
-/chatbot-source.zip
-/company-chatbot.zip
-
-# ==========================================
-# Test artifacts
-# ==========================================
-.coverage
-htmlcov/
-
-# ==========================================
-# Additional local development exclusions
-# ==========================================
-
-# VS Code workspace
-.vscode/
-
-# Python environments and caches
-**/.venv/
-**/venv/
-**/__pycache__/
-**/.pytest_cache/
-**/.mypy_cache/
-**/.ruff_cache/
-*.pyc
-*.pyo
-
-# All backup directories and files
-**/backup_*/
-**/backups/
-**/backup_*
-**/*_backup_*
-*.before-*
-
-# Environment secrets and temporary env backups
+# Environment variables and secrets
 **/.env
 **/.env.*
 !**/.env.example
 
-# Node dependencies
-**/node_modules/
-
-# Generated ChromaDB database
-/server/chroma-data/
-
-# Generated archives
-/chatbot-source.zip
-/company-chatbot.zip
-
-# Test artifacts
+# Build outputs
+**/dist/
+**/build/
+**/coverage/
 .coverage
 htmlcov/
 
+# IDE and editor
+.vscode/
+**/.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# ==========================================
+# BACKUPS AND TEMPORARY FILES
+# ==========================================
+
+**/backup_*/
+**/backups/
+**/*_backup_*
+*.bak
+*.bak-*
+*.before-*
+
+# ==========================================
+# GENERATED DATABASES AND CACHES
+# ==========================================
+
+/server/chroma-data/
+**/.chroma/
+
+# NASA generated embedding checkpoint
+/server/nasa/embedding_checkpoint.jsonl
 
 # Scientific PDF generated data
 /scientific-pdf-service/data/page_images/
 /scientific-pdf-service/data/results/
 /scientific-pdf-service/data/uploads/
 
-# NASA generated embedding checkpoint
-/server/nasa/embedding_checkpoint.jsonl
+# ==========================================
+# GENERATED ARCHIVES
+# ==========================================
 
-# Local scientific PDF runtime files
-/scientific-pdf-service/*.txt
+/chatbot-source.zip
+/company-chatbot.zip
+
+# ==========================================
+# LOGS
+# ==========================================
+
+*.log
+npm-debug.log*
+
+# Backup files
+**/backup_*
+
+# Temporary OCR debug output
+/scientific-pdf-service/ocr_function_debug.txt

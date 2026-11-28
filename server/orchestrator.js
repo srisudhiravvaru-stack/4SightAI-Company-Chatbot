@@ -1,4 +1,4 @@
-import { classifyResearchIntent, extractRequestedSourceFiles, resolveComparisonPapers } from "./research-intent.js";
+import { extractRequestedSourceFiles, resolveComparisonPapers } from "./research-intent.js";
 
 
 /**
@@ -733,79 +733,8 @@ export function createOrchestrator({
   }
 
   async function makePlan(question, signal, domain = "NASA", history = []) {
-    const intent = classifyResearchIntent(question);
-    const availableTools = new Set(toolSpecs(domain).map((tool) => tool.name));
-    const primaryModel = planner;
-
-    if (intent.type === "COMPARE" && availableTools.has("compareNasaPapers")) {
-      return {
-        task_summary: "Resolve the exact requested NASA papers from the indexed inventory and compare their original indexed passages.",
-        primary_model: primaryModel,
-        subtasks: [{
-          id: "compare-papers",
-          title: "Resolve and compare requested NASA papers",
-          instruction: "Resolve every explicit publication year, exact title or source filename against the complete indexed inventory. Stop on missing or ambiguous identities. Compare only passages belonging to the resolved papers.",
-          search_query: "",
-          depends_on: [],
-          model: primaryModel,
-          tool: "compareNasaPapers",
-        }],
-      };
-    }
-
-    const extractionTool = ({
-      EXTRACT_TABLES: "extractResearchTables",
-      EXTRACT_EQUATIONS: "extractResearchEquations",
-      EXTRACT_FIGURES: "extractResearchFigures",
-    })[intent.type];
-    if (extractionTool && availableTools.has(extractionTool)) {
-      const exactFiles = intent.requestedSourceFiles || [];
-      const pageMatch = String(question).match(/\bpages?\s+(\d+)(?:\s*[-–]\s*(\d+))?/i);
-      const extractionTask = {
-        id: "extract-assets",
-        title: `Extract NASA ${intent.type.replace("EXTRACT_", "").toLowerCase()}`,
-        instruction: "Use the exact resolved paper identity. Preserve PDF page numbers, source filename, extraction method and verification state. Do not fabricate rows, cells, equations or captions.",
-        search_query: "",
-        depends_on: [],
-        model: primaryModel,
-        tool: extractionTool,
-      };
-      if (pageMatch) {
-        extractionTask.pageStart = Number(pageMatch[1]);
-        extractionTask.pageEnd = Number(pageMatch[2] || pageMatch[1]);
-      }
-      if (exactFiles.length > 1) {
-        if (exactFiles.length > 10) throw new Error("Please limit one extraction request to at most 10 exact source PDFs.");
-        return {
-          task_summary: "Extract candidates separately from every explicitly named and verified NASA PDF.",
-          primary_model: primaryModel,
-          subtasks: exactFiles.map((sourceFile, index) => ({ ...extractionTask, id: `extract-${index + 1}`, title: `${extractionTask.title} from ${sourceFile}`, sourceFile, depends_on: [] })),
-        };
-      }
-      if (exactFiles.length === 1) extractionTask.sourceFile = exactFiles[0];
-      if (intent.requestedYears?.length > 1 && !exactFiles.length) {
-        if (intent.requestedYears.length > 10) throw new Error("Please limit one extraction request to at most 10 publication years.");
-        return {
-          task_summary: "Resolve every requested publication year independently against the complete inventory, then extract only its exact paper.",
-          primary_model: primaryModel,
-          subtasks: intent.requestedYears.map((year, index) => ({ ...extractionTask, id: `extract-year-${year}-${index + 1}`, title: `${extractionTask.title} (${year})`, requestedYear: year, depends_on: [] })),
-        };
-      }
-      const year = intent.requestedYears?.length === 1 ? intent.requestedYears[0] : null;
-      if (year) extractionTask.requestedYear = year;
-      else if (!extractionTask.sourceFile) {
-        return {
-          task_summary: "Resolve a candidate paper through NASA retrieval, then run one extraction operation.",
-          primary_model: primaryModel,
-          subtasks: [
-            { id: "resolve-paper", title: "Resolve NASA source", instruction: "Find the single most relevant indexed paper; do not select a paper if the request does not clearly identify one.", search_query: question, depends_on: [], model: primaryModel, tool: "searchNasaByFilters" },
-            { ...extractionTask, depends_on: ["resolve-paper"] },
-          ],
-        };
-      }
-      return { task_summary: "Extract candidates from the exact resolved NASA source file.", primary_model: primaryModel, subtasks: [extractionTask] };
-    }
-
+    // The LLM planner is the source of task/operation selection. Deterministic
+    // checks remain in task validation and tool execution, not intent classification.
     const catalog = keys
       .map(key => `- "${key}": ${shorten(models[key].description || "", 90)}`)
       .join("\n");
@@ -878,29 +807,6 @@ export function createOrchestrator({
       specs.map(tool => tool.name)
     );
 
-    // A planner response that contains only a search task is insufficient for
-    // explicit equation/formula extraction. Add a deterministic dependent task.
-    const wantsEquations = /\b(equation|equations|formula|formulas|calculate|calculation|parameters required)\b/i.test(question);
-    const wantsTables = /\b(table|tabular|table format)\b/i.test(question);
-    const searchTask = validated.subtasks.find(task => task.tool === "searchNasaByFilters");
-    if (searchTask) {
-      const addExtraction = (toolName, title, instruction) => {
-        if (validated.subtasks.some(task => task.tool === toolName)) return;
-        if (validated.subtasks.length >= 4) return;
-        validated.subtasks.push({
-          id: `t${validated.subtasks.length + 1}`,
-          title,
-          instruction,
-          search_query: "",
-          depends_on: [searchTask.id],
-          model: validated.primary_model,
-          tool: toolName,
-        });
-      };
-      if (wantsEquations) addExtraction("extractResearchEquations", "Extract NASA equations", "Extract equation text from the most relevant paper returned by the dependent NASA search. Preserve source page numbers.");
-      if (wantsTables) addExtraction("extractResearchTables", "Extract NASA tables", "Extract relevant tables from the most relevant paper returned by the dependent NASA search.");
-    }
-
     log(`validated plan tasks=${validated.subtasks.length}; tools=${validated.subtasks.map(task => task.tool || "worker").join(",")}`);
     return validated;
   }
@@ -953,16 +859,74 @@ export function createOrchestrator({
         log(`${sub.id}: prepared deterministic NASA search query`);
       }
 
-      // Metadata lookup must use a filename returned by a dependent search.
+      // Resolve metadata by the explicitly named source file first, validating it
+      // against the authoritative NASA inventory. Dependent search results are a fallback.
       else if (spec.name === "getNasaPaperMetadata") {
-        const paper = findNasaPaperInPrior(prior);
-        if (!paper?.sourceFile) {
-          throw new Error("No verified sourceFile found in dependent NASA search results.");
-        }
-        args = { sourceFile: paper.sourceFile };
-        log(`${sub.id}: prepared metadata lookup for ${args.sourceFile}`);
-      }
+        const requestedFiles = extractRequestedSourceFiles(
+          `${question}\n${sub.instruction || ""}`
+        );
+        const plannedSourceFile =
+          typeof sub.sourceFile === "string" ? sub.sourceFile.trim() : "";
+        const priorPaper = findNasaPaperInPrior(prior);
 
+        if (
+          plannedSourceFile &&
+          requestedFiles.length > 0 &&
+          !requestedFiles.some((file) => file.toLowerCase() === plannedSourceFile.toLowerCase())
+        ) {
+          throw new Error(
+            `Planner-selected source ${plannedSourceFile} does not match the user's explicit PDF reference.`
+          );
+        }
+
+        if (requestedFiles.length > 1 && !plannedSourceFile) {
+          throw new Error(
+            `Metadata lookup found multiple PDF references (${requestedFiles.join(", ")}). Resolve one exact paper before requesting metadata.`
+          );
+        }
+
+        const candidateSourceFile =
+          plannedSourceFile ||
+          (requestedFiles.length === 1 ? requestedFiles[0] : "") ||
+          priorPaper?.sourceFile ||
+          "";
+
+        if (!candidateSourceFile) {
+          throw new Error(
+            "Metadata lookup needs an exact PDF filename or a verified paper returned by a dependent NASA search."
+          );
+        }
+        if (!/^\d{11}\.pdf$/i.test(candidateSourceFile)) {
+          throw new Error(`Invalid NASA source identity: ${candidateSourceFile}`);
+        }
+
+        const inventoryRaw = await tools.call("buildResearchTimeline", {}, signal);
+        let inventory;
+        try {
+          inventory = typeof inventoryRaw === "string"
+            ? JSON.parse(inventoryRaw)
+            : inventoryRaw;
+        } catch {
+          throw new Error("NASA paper inventory returned invalid data; metadata lookup was stopped.");
+        }
+        if (!Array.isArray(inventory)) {
+          throw new Error("The authoritative NASA paper inventory is unavailable.");
+        }
+
+        const verifiedPaper = inventory.find(
+          (paper) =>
+            typeof paper?.sourceFile === "string" &&
+            paper.sourceFile.toLowerCase() === candidateSourceFile.toLowerCase()
+        );
+        if (!verifiedPaper) {
+          throw new Error(
+            `The exact source file ${candidateSourceFile} is not in the indexed NASA inventory. No substitute was selected.`
+          );
+        }
+
+        args = { sourceFile: verifiedPaper.sourceFile };
+        log(`${sub.id}: prepared metadata lookup for verified source ${args.sourceFile}`);
+      }
       // Equation/table extraction must use a filename returned by a dependent NASA search.
       else if (["extractResearchEquations", "extractResearchTables", "extractResearchFigures"].includes(spec.name)) {
         const exact = extractRequestedSourceFiles(question);

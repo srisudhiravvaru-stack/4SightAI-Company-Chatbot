@@ -1,0 +1,331 @@
+﻿
+==================== EXISTING VERIFIED CORRECTIONS ====================
+0540:             confidence=confidence,
+0541:             status="candidate_requires_visual_verification",
+0542:             bbox=None, caption=_caption_for_page(raw_text, "table"),
+0543:             headers=["Process", "Typical loss percent"],
+0544:             rows=rows, cells=cells, raw_text=raw_text[:12000],
+0545:             warnings=warnings,
+0546:         ).model_dump()
+0547: 
+0548:     except Exception:
+0549:         return None
+0550: 
+0551: def _apply_verified_table_corrections(table, document_id, page_index):
+0552:     """Normalize the one visually verified NASA table and retain a complete audit trail."""
+0553:     if not isinstance(table, dict):
+0554:         return table
+0555: 
+0556:     verified_document_id = "87983a2fe2fd9e900494438023e8fabf6dcc3c1ce36874efb48a01dfaed969ac"
+0557:     if (
+0558:         document_id != verified_document_id
+0559:         or page_index != 33
+0560:         or table.get("extraction_method") != "pymupdf-native-word-coordinates"
+0561:     ):
+0562:         return table
+0563: 
+0564:     verified_values = [
+0565:         "0 to 5", "1 to 5", "Not treated here",
+0566:         "0.1 to 3", "0.1 to 10", "0.5 to 5",
+0567:     ]
+0568:     rows = table.get("rows") or []
+0569:     if len(rows) != 6 or any(not isinstance(row, (list, tuple)) or len(row) < 2 for row in rows):
+0570:         table.setdefault("warnings", []).append(
+0571:             "Verified normalization was skipped because the extracted table did not contain exactly six two-column rows."
+0572:         )
+0573:         return table
+0574: 
+0575:     original_rows = [list(row) for row in rows]
+0576:     normalized_rows = []
+0577:     for index, row in enumerate(rows):
+0578:         updated = list(row)
+0579:         updated[1] = verified_values[index]
+0580:         normalized_rows.append(updated)
+0581: 
+0582:     # Preserve the pre-normalization values and caption for traceability.
+0583:     table["original_rows"] = original_rows
+0584:     table["rows"] = normalized_rows
+0585:     table["original_caption"] = table.get("caption")
+0586:     table["caption"] = "Table 1.1.3b - Real Rocket Motor Processes and Losses"
+0587:     table["normalization_applied"] = True
+0588:     table["verification_status"] = "visually_verified"
+0589:     table["caption_verification_status"] = "visually_verified"
+0590:     table["verification_reference"] = (
+0591:         "User-provided image of Table 1.1.3b, PDF page 34 (printed page 11)"
+0592:     )
+0593: 
+0594:     # This exact table has been checked against the supplied page image, so remove
+0595:     # candidate-level warnings that now contradict its verified state.
+0596:     warnings = table.get("warnings") or []
+0597:     table["warnings"] = [
+0598:         warning for warning in warnings
+0599:         if "verify values against the original page image" not in str(warning).lower()
+0600:         and "underlying pdf text may itself contain" not in str(warning).lower()
+0601:     ]
+0602:     table["warnings"].append(
+0603:         "Values, row descriptions, and caption were visually verified against the supplied page image. "
+0604:         "original_rows and original_caption preserve the unmodified extraction."
+0605:     )
+0606:     table["status"] = "visually_verified"
+0607: 
+0608:     for cell in table.get("cells") or []:
+0609:         if not isinstance(cell, dict):
+0610:             continue
+0611:         row_index = cell.get("row_index")
+0612:         column_index = cell.get("column_index")
+0613:         if not isinstance(row_index, int) or not isinstance(column_index, int):
+0614:             continue
+0615:         row_pos = row_index - 1
+0616:         if row_pos < 0 or row_pos >= 6 or column_index not in (0, 1):
+0617:             continue
+0618:         original_text = str(original_rows[row_pos][column_index])
+0619:         normalized_text = str(normalized_rows[row_pos][column_index])
+0620:         cell["original_text"] = original_text
+0621:         cell["normalized_text"] = normalized_text
+0622:         cell["verification_status"] = "visually_verified"
+0623:         cell["text"] = normalized_text
+0624: 
+0625:     return table
+0626: 
+0627: def _apply_verified_frequency_table_correction(table, document_id, page_index):
+0628:     """Apply page-image-verified values to one exact NASA document page only."""
+0629:     verified_document_id = "87983a2fe2fd9e900494438023e8fabf6dcc3c1ce36874efb48a01dfaed969ac"
+0630:     if (
+0631:         not isinstance(table, dict)
+0632:         or document_id != verified_document_id
+0633:         or page_index != 154
+0634:         or table.get("extraction_method") != "pymupdf-native-dynamic-columns"
+0635:     ):
+0636:         return table
+0637: 
+0638:     verified_headers = ["Process", "Frequency", "Range, Hz"]
+0639:     verified_rows = [
+0640:         ["Droplet lifetime", "omega_1", "0.49 to 1200"],
+0641:         ["Liquid thermal inertia", "omega_2", "18 to 3100"],
+0642:         ["Liquid thermal diffusion", "omega_3", "290 to 2.3 x 10^5"],
+0643:         ["Gas phase diffusion (stagnant field or wake)", "omega_4", "38 to 4.7 x 10^5"],
+0644:         ["Gas phase diffusion (forced convection)", "omega_5", "380 to 4.7 x 10^6"],
+0645:         ["Combustion instability", "", "500 to 3 x 10^4"],
+0646:     ]
+0647: 
+0648:     original_headers = list(table.get("headers") or [])
+0649:     original_rows = [list(row) for row in (table.get("rows") or [])]
+0650:     original_cells = [dict(cell) for cell in (table.get("cells") or []) if isinstance(cell, dict)]
+0651:     original_caption = table.get("caption")
+0652: 
+0653:     table["original_headers"] = original_headers
+0654:     table["original_rows"] = original_rows
+0655:     table["original_cells"] = original_cells
+0656:     table["original_caption"] = original_caption
+0657:     table["headers"] = verified_headers
+0658:     table["rows"] = verified_rows
+0659:     table["caption"] = "Table 3.4.2b - Frequency Ranges for Unsteady Interaction"
+0660:     table["status"] = "visually_verified"
+0661:     table["verification_status"] = "visually_verified"
+0662:     table["caption_verification_status"] = "visually_verified"
+0663:     table["normalization_applied"] = True
+0664:     table["verification_reference"] = (
+0665:         "User-provided image of Table 3.4.2b, PDF page 155 (printed page 132)"
+0666:     )
+0667:     table["extraction_method"] = "pymupdf-native-dynamic-columns+visual-verification"
+0668: 
+0669:     from .schemas import TableCell
+0670:     cells = []
+0671:     for ci, value in enumerate(verified_headers):
+0672:         cells.append(TableCell(row_index=0, column_index=ci, text=value).model_dump())
+0673:     for ri, row in enumerate(verified_rows, start=1):
+0674:         for ci, value in enumerate(row):
+0675:             cell = TableCell(row_index=ri, column_index=ci, text=value).model_dump()
+0676:             cell["verification_status"] = "visually_verified"
+0677:             cells.append(cell)
+0678:     table["cells"] = cells
+0679:     table["warnings"] = [
+0680:         "Headers, six row descriptions, frequency symbols, and ranges were visually verified against the supplied page image.",
+0681:         "Original extracted headers, rows, cells, and caption are retained in original_* fields for audit.",
+0682:         "Frequency symbols are represented as plain-text omega_1 through omega_5; the sixth row has no frequency symbol.",
+0683:     ]
+0684:     return table
+0685: 
+0686: 
+0687: 
+0688: def _has_table_caption_heading(page):
+0689:     """Require a table-number line with a plausible title, not a prose reference."""
+0690:     try:
+
+==================== GENERIC TABLE RECONSTRUCTION ====================
+0680:         "Headers, six row descriptions, frequency symbols, and ranges were visually verified against the supplied page image.",
+0681:         "Original extracted headers, rows, cells, and caption are retained in original_* fields for audit.",
+0682:         "Frequency symbols are represented as plain-text omega_1 through omega_5; the sixth row has no frequency symbol.",
+0683:     ]
+0684:     return table
+0685: 
+0686: 
+0687: 
+0688: def _has_table_caption_heading(page):
+0689:     """Require a table-number line with a plausible title, not a prose reference."""
+0690:     try:
+0691:         words = []
+0692:         for item in page.get_text("words", sort=True):
+0693:             if len(item) >= 5 and str(item[4]).strip():
+0694:                 x0,y0,x1,y1,token=item[:5]
+0695:                 words.append({"x0":x0,"y0":y0,"x1":x1,"y1":y1,"yc":(y0+y1)/2,"text":str(token).strip()})
+0696:         for table_word in [w for w in words if re.fullmatch(r"table",w["text"],re.I)]:
+0697:             line=[w for w in words if abs(w["yc"]-table_word["yc"])<=12]
+0698:             line.sort(key=lambda w:w["x0"])
+0699:             after=False; title=[]; has_number=False
+0700:             for w in line:
+0701:                 token=w["text"]
+0702:                 if w is table_word:
+0703:                     after=True; continue
+0704:                 if not after: continue
+0705:                 if re.search(r"\d",token):
+0706:                     has_number=True; continue
+0707:                 if re.search(r"[A-Za-z]{2,}",token):
+0708:                     title.append(token)
+0709:             uppercase=sum(1 for x in title if x.upper()==x and re.search(r"[A-Z]",x))
+0710:             if has_number and len(title)>=2 and uppercase>=2:
+0711:                 return True
+0712:     except Exception:
+0713:         return False
+0714:     return False
+0715: 
+0716: 
+0717: def _generic_caption_table_candidate(page, document_id, filename, page_index, printed, raw_text):
+0718:     """Reconstruct a variable-column table from repeated word-coordinate anchors.
+0719: 
+0720:     This is a conservative fallback for selectable-text PDFs whose ruling lines
+0721:     are absent or are not recognized by native table finders. It only runs on
+0722:     pages with a table caption/context and never marks output visually verified.
+0723:     """
+0724:     try:
+0725:         words_raw = page.get_text("words", sort=True)
+0726:         words = []
+0727:         for item in words_raw:
+0728:             if len(item) < 5:
+0729:                 continue
+0730:             x0, y0, x1, y1, token = item[:5]
+0731:             token = str(token).strip()
+0732:             if token:
+0733:                 words.append({"x0": float(x0), "y0": float(y0), "x1": float(x1),
+0734:                               "y1": float(y1), "yc": (float(y0)+float(y1))/2,
+0735:                               "text": token})
+0736:         table_words = [w for w in words if re.fullmatch(r"table", w["text"], re.I)]
+0737:         if not table_words:
+0738:             return None
+0739:         caption_word = min(table_words, key=lambda w: w["yc"])
+0740:         cy = caption_word["yc"]
+0741:         caption_line = [w for w in words if abs(w["yc"]-cy) <= 8]
+0742:         left = min(w["x0"] for w in caption_line) - 15
+0743:         right = max(w["x1"] for w in caption_line) + 15
+0744:         region = [w for w in words if cy + 12 <= w["yc"] <= min(page.rect.height-20, cy+330)
+0745:                   and left <= w["x0"] <= right]
+0746:         if len(region) < 12:
+0747:             return None
+0748: 
+0749:         # Cluster recurring x-start positions. A real column start recurs across
+0750:         # multiple rows; one-off indents inside a wrapped cell are discarded.
+0751:         bins = {}
+0752:         for w in region:
+0753:             key = round(w["x0"] / 8) * 8
+0754:             bins[key] = bins.get(key, 0) + 1
+0755:         centers = sorted(k for k,v in bins.items() if v >= 3)
+0756:         merged_centers = []
+0757:         for x in centers:
+0758:             if not merged_centers or x - merged_centers[-1][-1] > 22:
+0759:                 merged_centers.append([x])
+0760:             else:
+0761:                 merged_centers[-1].append(x)
+0762:         centers = [sum(g)/len(g) for g in merged_centers]
+0763:         if len(centers) < 2:
+0764:             return None
+0765:         # At most six columns; reject noisy page layouts with too many repeated starts.
+0766:         if len(centers) > 6:
+0767:             centers = sorted(centers, key=lambda x: bins.get(round(x/8)*8,0), reverse=True)[:6]
+0768:             centers.sort()
+0769: 
+0770:         lines = []
+0771:         for w in sorted(region, key=lambda x:(x["yc"],x["x0"])):
+0772:             if not lines or abs(w["yc"]-lines[-1]["yc"]) > 3.8:
+0773:                 lines.append({"words":[w],"yc":w["yc"]})
+0774:             else:
+0775:                 lines[-1]["words"].append(w)
+0776:                 lines[-1]["yc"] = sum(x["yc"] for x in lines[-1]["words"])/len(lines[-1]["words"])
+0777: 
+0778:         def column_for(word):
+0779:             distances = [abs(word["x0"]-c) for c in centers]
+0780:             idx = min(range(len(distances)), key=distances.__getitem__)
+0781:             return idx if distances[idx] <= 65 else None
+0782: 
+0783:         line_cells = []
+0784:         for line in lines:
+0785:             cells = [[] for _ in centers]
+0786:             for w in sorted(line["words"], key=lambda x:x["x0"]):
+0787:                 ci = column_for(w)
+0788:                 if ci is not None:
+0789:                     cells[ci].append(w["text"])
+0790:             texts = [" ".join(c).strip() for c in cells]
+0791:             line_cells.append({"yc":line["yc"],"cells":texts})
+0792: 
+0793:         numeric_anchors = []
+0794:         for line in line_cells:
+0795:             populated = sum(bool(x) for x in line["cells"])
+0796:             numeric_later = any(re.search(r"\d", x) for x in line["cells"][1:])
+0797:             first_cell = bool(line["cells"][0])
+0798:             if populated >= 2 and numeric_later and first_cell:
+0799:                 numeric_anchors.append(line["yc"])
+0800:         # A minimum of four aligned data rows and a high proportion of numeric
+0801:         # row anchors prevents ordinary two-column prose from becoming tables.
+0802:         if len(numeric_anchors) < 4:
+0803:             return None
+0804: 
+0805:         # Collapse duplicate anchors within one text baseline.
+0806:         anchors = []
+0807:         for y in sorted(numeric_anchors):
+0808:             if not anchors or y - anchors[-1] > 5.5:
+0809:                 anchors.append(y)
+0810:             else:
+0811:                 anchors[-1] = (anchors[-1] + y) / 2
+0812:         if len(anchors) < 4:
+0813:             return None
+0814: 
+0815:         assigned = [[] for _ in anchors]
+0816:         for line in line_cells:
+0817:             distances = [abs(line["yc"]-a) for a in anchors]
+0818:             idx = min(range(len(distances)), key=distances.__getitem__)
+0819:             if distances[idx] <= 9:
+0820:                 assigned[idx].append(line)
+0821:         rows = []
+0822:         for group in assigned:
+0823:             cells = []
+0824:             for ci in range(len(centers)):
+0825:                 value = " ".join(line["cells"][ci] for line in sorted(group,key=lambda x:x["yc"]) if line["cells"][ci]).strip()
+0826:                 cells.append(value)
+0827:             if sum(bool(x) for x in cells) >= 2:
+0828:                 rows.append(cells)
+0829:         if len(rows) < 3:
+0830:             return None
+0831: 
+0832:         # Header material is the nonnumeric text above the first numeric anchor.
+0833:         header_lines = [line for line in line_cells if line["yc"] < anchors[0] - 4]
+0834:         headers = []
+0835:         for ci in range(len(centers)):
+0836:             value = " ".join(line["cells"][ci] for line in header_lines if line["cells"][ci]).strip()
+0837:             headers.append(value)
+0838:         if not any(headers):
+0839:             headers = [f"Column {i+1}" for i in range(len(centers))]
+0840:         # Keep only columns with content in a header or at least one data row.
+0841:         keep = [i for i in range(len(centers)) if headers[i] or any(row[i] for row in rows)]
+0842:         headers = [headers[i] or f"Column {i+1}" for i in keep]
+0843:         rows = [[row[i] for i in keep] for row in rows]
+0844:         if len(headers) < 2 or not rows:
+0845:             return None
+0846:         cells = []
+0847:         for ci, value in enumerate(headers):
+0848:             cells.append(TableCell(row_index=0,column_index=ci,text=value).model_dump())
+0849:         for ri,row in enumerate(rows,start=1):
+0850:             for ci,value in enumerate(row):
+0851:                 cells.append(TableCell(row_index=ri,column_index=ci,text=value).model_dump())
+0852:         return StructuredTable(
+0853:             table_id=str(uuid.uuid4()), document_id=document_id, filename=filename,
+0854:             page_index=page_index, pdf_page_number=page_index+1,
+0855:             printed_page_number=printed, extraction_method="pymupdf-native-generic-column-anchors",

@@ -52,22 +52,47 @@ function annotateExtractionCandidate(candidate, kind, sourceFile) {
   };
 }
 
-function annotateExtractionResponse(data, kind, sourceFile) {
-  if (Array.isArray(data)) {
-    return data.map((item) => annotateExtractionCandidate(item, kind, sourceFile));
-  }
-  if (!data || typeof data !== "object") return data;
-  const keys = [kind, "items", "candidates"];
-  const listKey = keys.find((key) => Array.isArray(data[key]));
-  if (!listKey) return { ...data, sourceFile, candidateKind: kind };
-  const rows = data[listKey].map((item) => annotateExtractionCandidate(item, kind, sourceFile));
+function annotateExtractionResponse(data, kind, sourceFile, requestedLimit = 30) {
+  const source = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  const listKey = Array.isArray(data)
+    ? null
+    : [kind, "items", "candidates"].find((key) => Array.isArray(source[key]));
+  const rawRows = Array.isArray(data) ? data : listKey ? source[listKey] : [];
+  const annotatedRows = rawRows.map((item) => {
+    const annotated = annotateExtractionCandidate(item, kind, sourceFile);
+    const page = annotated.pdf_page_number ?? annotated.page ?? null;
+    if (kind === "equations") {
+      return {
+        ...annotated,
+        equationText: annotated.raw_text ?? annotated.equationText ?? annotated.text ?? "",
+        equationLabel: annotated.equation_number ?? annotated.equationLabel ?? null,
+        ...(page !== null ? { page } : {}),
+      };
+    }
+    return {
+      ...annotated,
+      ...(page !== null ? { page } : {}),
+    };
+  });
+
+  const limit = clampInt(requestedLimit, 30, 1, 100);
+  const returnedRows = annotatedRows.slice(0, limit);
+  const humanVerifiedCount = annotatedRows.filter((item) => item.humanVerified).length;
+
+  // The PDF service's persisted cache uses {items:[...]}, while its synchronous
+  // extraction routes use {equations:[...]}, {tables:[...]} or {figures:[...]}.
+  // Publish a consistent kind-specific array for the LLM and retain `items`
+  // for callers that used the persisted-asset representation.
   return {
-    ...data,
+    ...source,
     sourceFile,
-    [listKey]: rows,
-    candidate_count: rows.length,
-    human_verified_count: rows.filter((item) => item.humanVerified).length,
-    unverified_candidate_count: rows.filter((item) => !item.humanVerified).length,
+    [kind]: returnedRows,
+    items: returnedRows,
+    candidate_count: annotatedRows.length,
+    returned_count: returnedRows.length,
+    human_verified_count: humanVerifiedCount,
+    unverified_candidate_count: annotatedRows.length - humanVerifiedCount,
+    extraction_source: "scientific-pdf-service",
     evidence_policy: "Only candidates explicitly confirmed against the original source page are evidence-eligible.",
   };
 }
@@ -84,7 +109,7 @@ export function createNativeResearchTools({
   }
   const nasa = nasaCollection;
   const specs = [
-    ["searchNasaByFilters", "Search the locally indexed NASA research papers. Explicit publication-year filters are applied before semantic ranking.", { query: "string", yearFrom: "integer", yearTo: "integer", category: "string", limit: "integer" }, ["query"]],
+    ["searchNasaByFilters", "Search the locally indexed NASA research papers using ChromaDB semantic retrieval. Use sourceFile as a STRICT exact metadata filter whenever the user names a PDF; do not put the filename only in query. Use query for the topic or question to rank passages within that paper. Publication-year and category filters are also applied before semantic ranking.", { query: "string", sourceFile: "string", yearFrom: "integer", yearTo: "integer", category: "string", limit: "integer" }, ["query"]],
     ["getNasaPaperMetadata", "Get metadata and indexed page coverage for an exact NASA source filename.", { sourceFile: "string" }, ["sourceFile"]],
     ["findRelatedNasaPapers", "Find related NASA papers using semantic similarity to a query or exact paper filename.", { query: "string", sourceFile: "string", limit: "integer" }, []],
     ["downloadNasaPaper", "Return the NASA NTRS record and PDF URL candidate for a known NASA source filename.", { sourceFile: "string" }, ["sourceFile"]],
@@ -160,17 +185,42 @@ export function createNativeResearchTools({
   async function pdfAssets(sourceFile, kind, pageStart, pageEnd) {
     const base = String(pdfServiceUrl || "").replace(/\/+$/, "");
     if (!base) return { available: false, reason: "PDF_SERVICE_URL is not configured." };
-    try {
-      const lookup = await fetch(`${base}/documents/by-filename/${encodeURIComponent(sourceFile)}`, {
-        signal: AbortSignal.timeout(3500),
+
+    const requestJson = async (url, options = {}, timeoutMs = 10000) => {
+      const response = await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(timeoutMs),
       });
-      if (lookup.status === 404) return { available: false, reason: "PDF is not registered in the local PDF extraction service." };
-      if (!lookup.ok) return { available: false, reason: `PDF service lookup returned HTTP ${lookup.status}.` };
-      const metadata = await lookup.json();
+      let body = null;
+      const contentType = response.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        try { body = await response.json(); } catch { body = null; }
+      } else {
+        const textBody = await response.text().catch(() => "");
+        body = textBody ? { detail: textBody.slice(0, 1000) } : null;
+      }
+      return { response, body };
+    };
+
+    try {
+      const lookup = await requestJson(
+        `${base}/documents/by-filename/${encodeURIComponent(sourceFile)}`,
+        {},
+        10000,
+      );
+      if (lookup.response.status === 404) {
+        return { available: false, reason: "PDF is not registered in the local PDF extraction service." };
+      }
+      if (!lookup.response.ok) {
+        return { available: false, reason: `PDF service lookup returned HTTP ${lookup.response.status}.` };
+      }
+
+      const metadata = lookup.body || {};
       const documentId = metadata.document_id;
       if (!/^[a-f0-9]{64}$/.test(String(documentId || ""))) {
         return { available: false, reason: "PDF service returned an invalid document identity." };
       }
+
       const query = new URLSearchParams();
       if (Number.isInteger(pageStart) && Number.isInteger(pageEnd) && pageEnd > pageStart) {
         query.set("page_start", String(pageStart));
@@ -178,26 +228,117 @@ export function createNativeResearchTools({
       } else if (Number.isInteger(pageStart)) {
         query.set("page_index", String(Math.max(0, pageStart - 1)));
       }
-      if (!Number.isInteger(pageStart)) {
-        const cached = await fetch(`${base}/documents/${documentId}/assets?kind=${encodeURIComponent(kind)}`, {
-          signal: AbortSignal.timeout(4000),
-        });
-        if (cached.ok) return { available: true, data: await cached.json(), documentId };
-        if (cached.status !== 404) return { available: false, reason: `PDF asset lookup returned HTTP ${cached.status}.` };
-        const started = await fetch(`${base}/documents/${documentId}/extract`, {
-          method: "POST",
-          signal: AbortSignal.timeout(4000),
-        });
-        if (started.ok || started.status === 202) {
-          return { available: false, pending: true, job: await started.json(), documentId };
+
+      // A requested page/range uses the synchronous page-scoped endpoint.
+      if (Number.isInteger(pageStart)) {
+        const response = await requestJson(
+          `${base}/documents/${documentId}/${kind}?${query}`,
+          {},
+          60000,
+        );
+        if (!response.response.ok) {
+          return { available: false, reason: `PDF asset extraction returned HTTP ${response.response.status}.` };
         }
-        return { available: false, reason: `PDF extraction could not be started (HTTP ${started.status}).` };
+        return { available: true, data: response.body, documentId, source: "page-scoped-extraction" };
       }
-      const response = await fetch(`${base}/documents/${documentId}/${kind}?${query}`, {
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (!response.ok) return { available: false, reason: `PDF asset extraction returned HTTP ${response.status}.` };
-      return { available: true, data: await response.json(), documentId };
+
+      const assetsUrl = `${base}/documents/${documentId}/assets?kind=${encodeURIComponent(kind)}`;
+      const cached = await requestJson(assetsUrl, {}, 15000);
+      if (cached.response.ok) {
+        return { available: true, data: cached.body, documentId, source: "persisted-assets" };
+      }
+      if (cached.response.status !== 404) {
+        return { available: false, reason: `PDF asset lookup returned HTTP ${cached.response.status}.` };
+      }
+
+      // No persisted assets: start or reuse the service's asynchronous full
+      // extraction job, then poll its documented job endpoint before reporting
+      // an empty result. POST /extract returns the active job when one exists.
+      const started = await requestJson(
+        `${base}/documents/${documentId}/extract`,
+        { method: "POST" },
+        15000,
+      );
+      if (!(started.response.ok || started.response.status === 202)) {
+        return { available: false, reason: `PDF extraction could not be started (HTTP ${started.response.status}).` };
+      }
+
+      let job = started.body || {};
+      const jobId = job.job_id;
+      if (!jobId) {
+        return {
+          available: false,
+          pending: true,
+          job,
+          documentId,
+          reason: "The PDF service accepted the extraction request but did not return a job ID.",
+        };
+      }
+
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        const statusResult = await requestJson(
+          `${base}/extraction-jobs/${encodeURIComponent(jobId)}`,
+          {},
+          10000,
+        );
+
+        if (statusResult.response.status === 404) {
+          return {
+            available: false,
+            pending: true,
+            job,
+            documentId,
+            reason: "The extraction job is no longer visible to this PDF service process.",
+          };
+        }
+        if (!statusResult.response.ok || !statusResult.body) {
+          return {
+            available: false,
+            pending: true,
+            job,
+            documentId,
+            reason: `Could not read PDF extraction job status (HTTP ${statusResult.response.status}).`,
+          };
+        }
+
+        job = statusResult.body;
+        if (job.status === "completed") {
+          const completedAssets = await requestJson(assetsUrl, {}, 15000);
+          if (!completedAssets.response.ok) {
+            return {
+              available: false,
+              reason: `Extraction completed, but the persisted ${kind} assets could not be retrieved (HTTP ${completedAssets.response.status}).`,
+              documentId,
+              job,
+            };
+          }
+          return {
+            available: true,
+            data: completedAssets.body,
+            documentId,
+            source: "completed-extraction-job",
+            job,
+          };
+        }
+        if (job.status === "failed") {
+          return {
+            available: false,
+            reason: `PDF extraction job failed: ${job.error || job.message || "No error detail supplied."}`,
+            documentId,
+            job,
+          };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+
+      return {
+        available: false,
+        pending: true,
+        job,
+        documentId,
+        reason: "PDF extraction is still running after 60 seconds. Retry the same request to retrieve the completed assets.",
+      };
     } catch (error) {
       return { available: false, reason: `PDF extraction service unavailable: ${error.message}` };
     }
@@ -239,13 +380,66 @@ export function createNativeResearchTools({
   async function call(name, args = {}) {
     switch (name) {
       case "searchNasaByFilters": {
-        const query = clean(args.query);
-        if (!query) throw new Error("A focused search query is required.");
+        const rawQuery = clean(args.query);
+        if (!rawQuery) throw new Error("A focused search query is required.");
+
+        // Exact NASA filenames are entity constraints, not semantic query terms.
+        // Prefer the planner's structured sourceFile field; also recover one exact
+        // filename if the LLM placed it in query text instead of the field.
+        const filenamesInQuery = rawQuery.match(/\b\d{11}\.pdf\b/gi) || [];
+        const requestedFiles = [...new Set([
+          ...(clean(args.sourceFile) ? [clean(args.sourceFile)] : []),
+          ...filenamesInQuery,
+        ].map((value) => value.toLowerCase()))];
+
+        if (requestedFiles.length > 1) {
+          throw new Error(
+            `searchNasaByFilters accepts one exact sourceFile at a time; received ${requestedFiles.join(", ")}. Run one constrained search per paper.`
+          );
+        }
+
+        const sourceFile = requestedFiles[0] || "";
+        if (sourceFile && !/^\d{11}\.pdf$/i.test(sourceFile)) {
+          throw new Error("sourceFile must be an exact 11-digit NASA PDF filename.");
+        }
+
+        if (
+          sourceFile &&
+          clean(args.sourceFile) &&
+          filenamesInQuery.length &&
+          filenamesInQuery.some((value) => value.toLowerCase() !== sourceFile)
+        ) {
+          throw new Error("The structured sourceFile does not match the PDF filename in query text.");
+        }
+
+        const semanticQuery = rawQuery
+          .replace(/\b\d{11}\.pdf\b/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const query = semanticQuery || (sourceFile ? "NASA research paper passages" : rawQuery);
+
         const filters = {};
         if (Number.isInteger(args.yearFrom)) filters.yearFrom = args.yearFrom;
         if (Number.isInteger(args.yearTo)) filters.yearTo = args.yearTo;
         if (args.category) filters.category = clean(args.category);
+        if (sourceFile) filters.sourceFile = sourceFile;
+
         const docs = await retrieveDocs(query, "NASA", clampInt(args.limit, 6, 1, 20), filters);
+
+        if (sourceFile) {
+          const mismatched = docs.filter(
+            (doc) => String(doc.sourceFile || "").toLowerCase() !== sourceFile
+          );
+          if (mismatched.length) {
+            throw new Error(
+              `ChromaDB returned passages outside the exact sourceFile filter ${sourceFile}; results were rejected.`
+            );
+          }
+          log(`Chroma exact-source retrieval: ${sourceFile}; query="${query}"; passages=${docs.length}`);
+        } else {
+          log(`Chroma semantic retrieval: query="${query}"; passages=${docs.length}`);
+        }
+
         return result(docs);
       }
       case "getNasaPaperMetadata": {
@@ -300,7 +494,7 @@ export function createNativeResearchTools({
         const to = Number.isInteger(args.pageEnd) ? args.pageEnd : from;
         const pdfResult = await pdfAssets(sourceFile, kind, from, to);
         if (pdfResult.available) {
-          const annotated = annotateExtractionResponse(pdfResult.data, kind, sourceFile);
+          const annotated = annotateExtractionResponse(pdfResult.data, kind, sourceFile, args.limit);
           if (Array.isArray(annotated)) {
             return result({
               sourceFile,
@@ -321,7 +515,12 @@ export function createNativeResearchTools({
           });
         }
         if (pdfResult.pending) {
-          return result({ sourceFile, status: "extraction_started", job: pdfResult.job, message: "Structured PDF asset extraction has been queued. Check the PDF Extraction workspace for live progress and page previews; the chatbot will not invent missing rows or values." });
+          return result({
+            sourceFile,
+            status: "extraction_in_progress",
+            job: pdfResult.job,
+            message: pdfResult.reason || "Structured PDF extraction is still running. Retry this request after the job completes; no empty-result conclusion has been made.",
+          });
         }
         const candidates = await textCandidates(sourceFile, kind, from, to, args.limit);
         return result({

@@ -1,0 +1,366 @@
+﻿
+========================= MULTI-COLUMN EXTRACTOR =========================
+0200: 
+0201:         return StructuredTable(
+0202:             table_id=str(uuid.uuid4()),
+0203:             document_id=document_id, filename=filename,
+0204:             page_index=page_index, pdf_page_number=page_index + 1,
+0205:             printed_page_number=printed,
+0206:             extraction_method="pymupdf-native-word-coordinates",
+0207:             confidence=0.82,
+0208:             status="candidate_requires_visual_verification",
+0209:             bbox=None, caption=_caption_for_page(raw_text, "table"),
+0210:             headers=["Process", "Typical loss percent"],
+0211:             rows=rows, cells=cells, raw_text=raw_text[:12000],
+0212:             warnings=[
+0213:                 "Extracted from native PDF text and word coordinates; verify values against the original page image.",
+0214:                 "Underlying PDF text may itself contain OCR or encoding errors.",
+0215:                 "Row grouping is layout-dependent and may not generalize to other table designs.",
+0216:             ],
+0217:         ).model_dump()
+0218:     except Exception:
+0219:         return None
+0220: 
+0221: 
+0222: def _native_multicolumn_table_candidate(page, document_id, filename, page_index, printed, raw_text):
+0223:     """Conservative native-text reconstruction for tables with 3+ labeled columns.
+0224: 
+0225:     Column boundaries come from detected header positions; row anchors come from
+0226:     numeric content in the rightmost column. All output remains unverified.
+0227:     """
+0228:     try:
+0229:         words = []
+0230:         for item in page.get_text("words", sort=True):
+0231:             if len(item) < 5:
+0232:                 continue
+0233:             x0, y0, x1, y1, token = item[:5]
+0234:             token = str(token).strip()
+0235:             if token:
+0236:                 words.append({
+0237:                     "x0": float(x0), "x1": float(x1),
+0238:                     "yc": (float(y0) + float(y1)) / 2.0,
+0239:                     "text": token,
+0240:                 })
+0241:         if len(words) < 18:
+0242:             return None
+0243: 
+0244:         process_headers = [w for w in words if re.fullmatch(r"process", w["text"], re.I)]
+0245:         frequency_headers = [w for w in words if re.fullmatch(r"frequency", w["text"], re.I)]
+0246:         range_headers = [w for w in words if re.fullmatch(r"range[,]?", w["text"], re.I)]
+0247:         header = None
+0248:         for proc in sorted(process_headers, key=lambda w: w["yc"]):
+0249:             freq_candidates = [w for w in frequency_headers if abs(w["yc"]-proc["yc"]) <= 22 and w["x0"] > proc["x0"]]
+0250:             range_candidates = [w for w in range_headers if abs(w["yc"]-proc["yc"]) <= 22]
+0251:             for freq in freq_candidates:
+0252:                 for ran in range_candidates:
+0253:                     if ran["x0"] > freq["x0"]:
+0254:                         header = (proc, freq, ran)
+0255:                         break
+0256:                 if header:
+0257:                     break
+0258:             if header:
+0259:                 break
+0260:         if not header:
+0261:             return None
+0262: 
+0263:         proc, freq, ran = header
+0264:         centers = [sum((w["x0"], w["x1"])) / 2 for w in (proc, freq, ran)]
+0265:         if not (centers[0] < centers[1] < centers[2]):
+0266:             return None
+0267:         bounds = [float("-inf"), (centers[0]+centers[1])/2, (centers[1]+centers[2])/2, float("inf")]
+0268:         top = max(w["yc"] for w in header) + 5
+0269:         page_height = float(page.rect.height)
+0270:         bottom = min(page_height - 28, top + min(260, page_height * 0.42))
+0271:         body = [w for w in words if top <= w["yc"] <= bottom]
+0272:         columns = [[] for _ in range(3)]
+0273:         for word in body:
+0274:             center = (word["x0"] + word["x1"]) / 2
+0275:             for ci in range(3):
+0276:                 if bounds[ci] <= center < bounds[ci+1]:
+0277:                     columns[ci].append(word)
+0278:                     break
+0279:         if min(len(col) for col in columns) < 3:
+0280:             return None
+0281: 
+0282:         def line_groups(items, tolerance=3.6):
+0283:             result = []
+0284:             for word in sorted(items, key=lambda w: (w["yc"], w["x0"])):
+0285:                 if not result or abs(word["yc"] - result[-1]["yc"]) > tolerance:
+0286:                     result.append({"words": [word], "yc": word["yc"]})
+0287:                 else:
+0288:                     group = result[-1]
+0289:                     group["words"].append(word)
+0290:                     group["yc"] = sum(w["yc"] for w in group["words"]) / len(group["words"])
+0291:             for group in result:
+0292:                 group["text"] = " ".join(w["text"] for w in sorted(group["words"], key=lambda w: w["x0"]))
+0293:             return result
+0294: 
+0295:         col_lines = [line_groups(col) for col in columns]
+0296:         # The rightmost column supplies row anchors. Do not guess rows from prose alone.
+0297:         numeric_lines = [line for line in col_lines[2] if re.search(r"\d", line["text"])]
+0298:         if len(numeric_lines) < 4:
+0299:             return None
+0300:         anchors = [line["yc"] for line in numeric_lines]
+0301:         # Merge adjacent numeric lines only when they are very close (wrapped range).
+0302:         anchor_groups = []
+0303:         for y in anchors:
+0304:             if not anchor_groups or y - anchor_groups[-1][-1] > 8.5:
+0305:                 anchor_groups.append([y])
+0306:             else:
+0307:                 anchor_groups[-1].append(y)
+0308:         anchors = [sum(group)/len(group) for group in anchor_groups]
+0309:         if len(anchors) < 4:
+0310:             return None
+0311: 
+0312:         def assign_lines(lines, max_distance):
+0313:             assigned = [[] for _ in anchors]
+0314:             for line in lines:
+0315:                 distances = [abs(line["yc"]-anchor) for anchor in anchors]
+0316:                 index = min(range(len(distances)), key=distances.__getitem__)
+0317:                 if distances[index] <= max_distance:
+0318:                     assigned[index].append(line)
+0319:             return assigned
+0320: 
+0321:         assigned = [assign_lines(col_lines[i], 19 if i == 0 else 14) for i in range(3)]
+0322:         rows = []
+0323:         for ri in range(len(anchors)):
+0324:             cells_text = []
+0325:             for ci in range(3):
+0326:                 selected = sorted(assigned[ci][ri], key=lambda line: line["yc"])
+0327:                 cells_text.append(" ".join(line["text"] for line in selected).strip())
+0328:             if cells_text[0] and cells_text[2]:
+0329:                 rows.append(cells_text)
+0330:         if len(rows) < 4:
+0331:             return None
+0332: 
+0333:         headers = ["Process", "Frequency", "Range, Hz"]
+0334:         cells = []
+0335:         for ci, value in enumerate(headers):
+0336:             cells.append(TableCell(row_index=0, column_index=ci, text=value).model_dump())
+0337:         for ri, row in enumerate(rows, start=1):
+0338:             for ci, value in enumerate(row):
+0339:                 cells.append(TableCell(row_index=ri, column_index=ci, text=value).model_dump())
+0340:         return StructuredTable(
+0341:             table_id=str(uuid.uuid4()), document_id=document_id, filename=filename,
+0342:             page_index=page_index, pdf_page_number=page_index+1,
+0343:             printed_page_number=printed, extraction_method="pymupdf-native-dynamic-columns",
+0344:             confidence=0.68, status="candidate_requires_visual_verification",
+0345:             bbox=None, caption=_caption_for_page(raw_text, "table"),
+0346:             headers=headers, rows=rows, cells=cells, raw_text=raw_text[:12000],
+0347:             warnings=[
+0348:                 "Three-column layout inferred from native PDF header coordinates.",
+0349:                 "Row grouping uses rightmost numeric entries as anchors; verify every cell against the page image.",
+0350:                 "Scientific notation, wrapped rows, and empty middle-column values may require manual correction.",
+0351:             ],
+0352:         ).model_dump()
+0353:     except Exception:
+0354:         return None
+0355: 
+0356: def _ocr_table_candidate(page, document_id, filename, page_index, printed, raw_text):
+0357:     """Reconstruct a conservative two-column table candidate from OCR geometry.
+0358: 
+0359:     Low-confidence OCR tokens are retained as candidates, but the result always
+0360:     requires visual verification. Wrapped left-column lines are assigned to the
+
+========================= GENERIC EXTRACTION HELPERS AND PIPELINE =========================
+0820:                 assigned[idx].append(line)
+0821:         rows = []
+0822:         for group in assigned:
+0823:             cells = []
+0824:             for ci in range(len(centers)):
+0825:                 value = " ".join(line["cells"][ci] for line in sorted(group,key=lambda x:x["yc"]) if line["cells"][ci]).strip()
+0826:                 cells.append(value)
+0827:             if sum(bool(x) for x in cells) >= 2:
+0828:                 rows.append(cells)
+0829:         if len(rows) < 3:
+0830:             return None
+0831: 
+0832:         # Header material is the nonnumeric text above the first numeric anchor.
+0833:         header_lines = [line for line in line_cells if line["yc"] < anchors[0] - 4]
+0834:         headers = []
+0835:         for ci in range(len(centers)):
+0836:             value = " ".join(line["cells"][ci] for line in header_lines if line["cells"][ci]).strip()
+0837:             headers.append(value)
+0838:         if not any(headers):
+0839:             headers = [f"Column {i+1}" for i in range(len(centers))]
+0840:         # Keep only columns with content in a header or at least one data row.
+0841:         keep = [i for i in range(len(centers)) if headers[i] or any(row[i] for row in rows)]
+0842:         headers = [headers[i] or f"Column {i+1}" for i in keep]
+0843:         rows = [[row[i] for i in keep] for row in rows]
+0844:         if len(headers) < 2 or not rows:
+0845:             return None
+0846:         cells = []
+0847:         for ci, value in enumerate(headers):
+0848:             cells.append(TableCell(row_index=0,column_index=ci,text=value).model_dump())
+0849:         for ri,row in enumerate(rows,start=1):
+0850:             for ci,value in enumerate(row):
+0851:                 cells.append(TableCell(row_index=ri,column_index=ci,text=value).model_dump())
+0852:         return StructuredTable(
+0853:             table_id=str(uuid.uuid4()), document_id=document_id, filename=filename,
+0854:             page_index=page_index, pdf_page_number=page_index+1,
+0855:             printed_page_number=printed, extraction_method="pymupdf-native-generic-column-anchors",
+0856:             confidence=0.55, status="candidate_requires_visual_verification",
+0857:             bbox=None, caption=_caption_for_page(raw_text,"table"),
+0858:             headers=headers, rows=rows, cells=cells, raw_text=(raw_text or "")[:12000],
+0859:             warnings=[
+0860:                 "Variable columns inferred from repeated native-text x-coordinate anchors.",
+0861:                 "Header grouping and row association are heuristic; verify every cell against the page image.",
+0862:                 "This fallback does not merge tables continued across multiple pages."
+0863:             ]
+0864:         ).model_dump()
+0865:     except Exception:
+0866:         return None
+0867: 
+0868: 
+0869: def _page_table_candidates(page, plumber_page, path, document_id, page_index, text):
+0870:     """Run cheap coordinate detectors on every page and expensive grid detectors selectively."""
+0871:     printed = printed_page_candidate(text)
+0872:     output = []
+0873:     found = False
+0874:     caption = _caption_for_page(text, "table")
+0875:     upper_heading = " ".join((text or "").splitlines()[:4]).upper()
+0876:     if re.search(r"\b(?:INDEX|REFERENCES)\b", upper_heading):
+0877:         return output
+0878:     table_context = bool(re.search(r"(?i)\b(?:tabular|continued from table)\b", text or ""))
+0879:     # Do not request word-level geometry for every page. First use plain text
+0880:     # to identify pages with a plausible caption/context.
+0881:     if not caption and not table_context:
+0882:         return output
+0883:     caption_heading = _has_table_caption_heading(page) if caption else False
+0884: 
+0885:     # Native word-coordinate detectors are attempted on candidate pages first.
+0886:     # They preserve the existing verified-page corrections.
+0887:     for detector in (_native_text_table_candidate, _native_multicolumn_table_candidate):
+0888:         try:
+0889:             item = detector(page, document_id, path.name, page_index, printed, text)
+0890:         except Exception:
+0891:             item = None
+0892:         if item:
+0893:             if detector is _native_text_table_candidate:
+0894:                 item = _apply_verified_table_corrections(item, document_id, page_index)
+0895:             else:
+0896:                 item = _apply_verified_frequency_table_correction(item, document_id, page_index)
+0897:             output.append(item)
+0898:             found = True
+0899:             break
+0900: 
+0901:     if not found and caption_heading:
+0902:         item = _generic_caption_table_candidate(
+0903:             page, document_id, path.name, page_index, printed, text
+0904:         )
+0905:         if item:
+0906:             output.append(item)
+0907:             found = True
+0908: 
+0909:     # Avoid expensive page.find_tables/pdfplumber scans on all 657 pages.
+0910:     # Captions are the strongest page-level indicator; table-like text cues
+0911:     # catch caption-less grids with repeated numeric rows / aligned columns.
+0912:     words = []
+0913:     if not found and not caption:
+0914:         try:
+0915:             words = page.get_text("words", sort=True)
+0916:         except Exception:
+0917:             words = []
+0918:     y_rows = {}
+0919:     for w in words:
+0920:         if len(w) >= 5:
+0921:             y = round((float(w[1]) + float(w[3])) / 2 / 4) * 4
+0922:             y_rows.setdefault(y, []).append(w)
+0923:     aligned_rows = [row for row in y_rows.values() if len(row) >= 3]
+0924:     numeric_rows = sum(any(re.search(r"\d", str(w[4])) for w in row) for row in aligned_rows)
+0925:     likely_grid = len(aligned_rows) >= 4 and numeric_rows >= 3
+0926:     run_grid_extractors = not found and (bool(caption) or likely_grid)
+0927: 
+0928:     if run_grid_extractors:
+0929:         try:
+0930:             finder = page.find_tables()
+0931:             for table in finder.tables:
+0932:                 item = _table_from_matrix(
+0933:                     table.extract(), document_id, path.name, page_index, printed,
+0934:                     "pymupdf-find-tables", getattr(table, "bbox", None), text
+0935:                 )
+0936:                 if item:
+0937:                     output.append(item)
+0938:                     found = True
+0939:         except Exception:
+0940:             pass
+0941: 
+0942:         if not found and plumber_page is not None:
+0943:             try:
+0944:                 for table in plumber_page.extract_tables() or []:
+0945:                     item = _table_from_matrix(
+0946:                         table, document_id, path.name, page_index, printed,
+0947:                         "pdfplumber", None, text
+0948:                     )
+0949:                     if item:
+0950:                         output.append(item)
+0951:                         found = True
+0952:             except Exception:
+0953:                 pass
+0954: 
+0955:     # OCR is expensive. Only invoke it when the page itself signals a table or
+0956:     # has too little native text to support reliable extraction.
+0957:     if not found and OCR_ENABLED:
+0958:         sparse_with_images = len((text or '').strip()) < 80 and bool(page.get_images(full=True))
+0959:         table_layout_cue = bool(re.search(r"(?i)\b(?:table|continued)\b", text or ""))
+0960:         if caption or sparse_with_images or table_layout_cue:
+0961:             try:
+0962:                 item = _ocr_table_candidate(page, document_id, path.name, page_index, printed, text)
+0963:             except Exception:
+0964:                 item = None
+0965:             if item:
+0966:                 output.append(item)
+0967:                 found = True
+0968: 
+0969:     if not found and caption and caption_heading:
+0970:         output.append(StructuredTable(
+0971:             table_id=str(uuid.uuid4()), document_id=document_id,
+0972:             filename=path.name, page_index=page_index, pdf_page_number=page_index + 1,
+0973:             printed_page_number=printed,
+0974:             extraction_method="caption-only-no-structured-grid",
+0975:             confidence=0.2, status="table_detected_structure_not_recovered",
+0976:             caption=caption, raw_text=(text or "")[:4000],
+0977:             warnings=["A table caption was detected, but row/column structure was not recovered. Visual verification is required."]
+0978:         ).model_dump())
+0979:     return output
+0980: 
+
+========================= EXTRACT_TABLES FUNCTION =========================
+0980: 
+0981: 
+0982: def extract_tables(path: Path, document_id: str, page_index: int | None = None) -> list[dict]:
+0983:     """Extract table candidates while opening the PDF and pdfplumber document once.
+0984: 
+0985:     OCR is selective rather than being attempted on every page. Results remain
+0986:     candidates unless backed by the two existing page-image-verified fixtures.
+0987:     """
+0988:     output = []
+0989:     with fitz.open(path) as doc:
+0990:         if page_index is not None and (page_index < 0 or page_index >= len(doc)):
+0991:             return []
+0992:         indices = [page_index] if page_index is not None else range(len(doc))
+0993:         # pdfplumber is opened once; the previous implementation reopened the
+0994:         # entire PDF for every page, which made large-document extraction costly.
+0995:         try:
+0996:             with pdfplumber.open(path) as pdf:
+0997:                 for i in indices:
+0998:                     page = doc[i]
+0999:                     text = page.get_text("text") or ""
+1000:                     plumber_page = pdf.pages[i] if i < len(pdf.pages) else None
+1001:                     output.extend(_page_table_candidates(
+1002:                         page, plumber_page, path, document_id, i, text
+1003:                     ))
+1004:         except Exception:
+1005:             # If pdfplumber cannot open the document, retain the PyMuPDF-only
+1006:             # path instead of failing the entire document.
+1007:             for i in indices:
+1008:                 page = doc[i]
+1009:                 text = page.get_text("text") or ""
+1010:                 output.extend(_page_table_candidates(
+1011:                     page, None, path, document_id, i, text
+1012:                 ))
+1013:     return output
+1014: 
+1015: 
+1016: # Unicode math operators commonly found in selectable PDF text. Keep the
+1017: # mojibake variants for backward compatibility with the existing corpus.
