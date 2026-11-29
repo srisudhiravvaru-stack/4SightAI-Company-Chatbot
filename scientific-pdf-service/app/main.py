@@ -10,6 +10,7 @@ from .extract import (
     sha256_file, inspect_pdf, extract_tables, extract_equations,
     extract_figures, render_page, ocr_page
 )
+from .quality_publish import convert_quality_report
 import fitz
 import math
 import traceback
@@ -1209,7 +1210,32 @@ def page_ocr(document_id: str, page_index: int):
             raise HTTPException(404, "page_index outside document")
     return {"document_id": document_id, "page_index": page_index, **ocr_page(pdf, page_index)}
 
+def _publish_quality_report_to_assets(report: dict, record: dict) -> dict:
+    """Publish v2.4.2 candidates into the asset store consumed by existing APIs.
+
+    The upsert path preserves earlier candidates and human page-image reviews.
+    New machine results are never marked verified by this publication step.
+    """
+    document_id = str(record.get("document_id") or report.get("document_id") or "")
+    source_filename = Path(str(record.get("source_filename") or report.get("registered_source_filename") or "unknown.pdf")).name
+    page_count = int(record.get("page_count") or report.get("source_page_count") or report.get("page_count") or 0)
+    converted = convert_quality_report(report, source_filename, document_id, page_count)
+    result = {"candidate_counts": {}, "stored_counts": {}, "preserved_review_state": True}
+    for kind in _EXTRACTION_KINDS:
+        candidates = converted["items"].get(kind, [])
+        stored = _upsert_asset_items(
+            document_id, kind, candidates, source_filename, page_count, replace_all=False
+        )
+        result["candidate_counts"][kind] = len(candidates)
+        result["stored_counts"][kind] = len(stored)
+    result["manifest"] = _refresh_document_manifest(document_id, source_filename, page_count)
+    return result
+
+
 # FOUR_SIGHT_QUALITY_V242_BEGIN
 from .quality_api import install_quality_routes as _install_quality_routes_v242
-_install_quality_routes_v242(app, UPLOAD_DIR, RESULT_DIR)
+_install_quality_routes_v242(
+    app, UPLOAD_DIR, RESULT_DIR, legacy_ocr_enabled=OCR_ENABLED,
+    asset_publisher=_publish_quality_report_to_assets
+)
 # FOUR_SIGHT_QUALITY_V242_END

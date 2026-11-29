@@ -84,3 +84,21 @@ npm-debug.log*
 
 # Temporary OCR debug output
 /scientific-pdf-service/ocr_function_debug.txt
+
+
+# ==========================================
+# All temporary backups
+# ==========================================
+
+**/backup_*/
+**/backup-*/
+**/backups/
+**/*_backup_*
+**/*-backup-*
+
+# Backup files
+*.bak
+*.bak-*
+*.before-*
+# Versioned temporary backups
+*.v*-backup

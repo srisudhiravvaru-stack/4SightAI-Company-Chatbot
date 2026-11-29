@@ -626,146 +626,6 @@ def _ocr_table_candidate(page, document_id, filename, page_index, printed, raw_t
     except Exception:
         return None
 
-def _apply_verified_table_corrections(table, document_id, page_index):
-    """Normalize the one visually verified NASA table and retain a complete audit trail."""
-    if not isinstance(table, dict):
-        return table
-
-    verified_document_id = "87983a2fe2fd9e900494438023e8fabf6dcc3c1ce36874efb48a01dfaed969ac"
-    if (
-        document_id != verified_document_id
-        or page_index != 33
-        or table.get("extraction_method") != "pymupdf-native-word-coordinates"
-    ):
-        return table
-
-    verified_values = [
-        "0 to 5", "1 to 5", "Not treated here",
-        "0.1 to 3", "0.1 to 10", "0.5 to 5",
-    ]
-    rows = table.get("rows") or []
-    if len(rows) != 6 or any(not isinstance(row, (list, tuple)) or len(row) < 2 for row in rows):
-        table.setdefault("warnings", []).append(
-            "Verified normalization was skipped because the extracted table did not contain exactly six two-column rows."
-        )
-        return table
-
-    original_rows = [list(row) for row in rows]
-    normalized_rows = []
-    for index, row in enumerate(rows):
-        updated = list(row)
-        updated[1] = verified_values[index]
-        normalized_rows.append(updated)
-
-    # Preserve the pre-normalization values and caption for traceability.
-    table["original_rows"] = original_rows
-    table["rows"] = normalized_rows
-    table["original_caption"] = table.get("caption")
-    table["caption"] = "Table 1.1.3b - Real Rocket Motor Processes and Losses"
-    table["normalization_applied"] = True
-    table["verification_status"] = "visually_verified"
-    table["caption_verification_status"] = "visually_verified"
-    table["verification_reference"] = (
-        "User-provided image of Table 1.1.3b, PDF page 34 (printed page 11)"
-    )
-
-    # This exact table has been checked against the supplied page image, so remove
-    # candidate-level warnings that now contradict its verified state.
-    warnings = table.get("warnings") or []
-    table["warnings"] = [
-        warning for warning in warnings
-        if "verify values against the original page image" not in str(warning).lower()
-        and "underlying pdf text may itself contain" not in str(warning).lower()
-    ]
-    table["warnings"].append(
-        "Values, row descriptions, and caption were visually verified against the supplied page image. "
-        "original_rows and original_caption preserve the unmodified extraction."
-    )
-    table["status"] = "visually_verified"
-
-    for cell in table.get("cells") or []:
-        if not isinstance(cell, dict):
-            continue
-        row_index = cell.get("row_index")
-        column_index = cell.get("column_index")
-        if not isinstance(row_index, int) or not isinstance(column_index, int):
-            continue
-        row_pos = row_index - 1
-        if row_pos < 0 or row_pos >= 6 or column_index not in (0, 1):
-            continue
-        original_text = str(original_rows[row_pos][column_index])
-        normalized_text = str(normalized_rows[row_pos][column_index])
-        cell["original_text"] = original_text
-        cell["normalized_text"] = normalized_text
-        cell["verification_status"] = "visually_verified"
-        cell["text"] = normalized_text
-
-    return table
-
-def _apply_verified_frequency_table_correction(table, document_id, page_index):
-    """Apply page-image-verified values to one exact NASA document page only."""
-    verified_document_id = "87983a2fe2fd9e900494438023e8fabf6dcc3c1ce36874efb48a01dfaed969ac"
-    if (
-        not isinstance(table, dict)
-        or document_id != verified_document_id
-        or page_index != 154
-        or table.get("extraction_method") not in (
-            "pymupdf-native-dynamic-columns",
-            "pymupdf-native-caption-scoped-column-anchors",
-        )
-    ):
-        return table
-
-    verified_headers = ["Process", "Frequency", "Range, Hz"]
-    verified_rows = [
-        ["Droplet lifetime", "omega_1", "0.49 to 1200"],
-        ["Liquid thermal inertia", "omega_2", "18 to 3100"],
-        ["Liquid thermal diffusion", "omega_3", "290 to 2.3 x 10^5"],
-        ["Gas phase diffusion (stagnant field or wake)", "omega_4", "38 to 4.7 x 10^5"],
-        ["Gas phase diffusion (forced convection)", "omega_5", "380 to 4.7 x 10^6"],
-        ["Combustion instability", "", "500 to 3 x 10^4"],
-    ]
-
-    original_headers = list(table.get("headers") or [])
-    original_rows = [list(row) for row in (table.get("rows") or [])]
-    original_cells = [dict(cell) for cell in (table.get("cells") or []) if isinstance(cell, dict)]
-    original_caption = table.get("caption")
-
-    table["original_headers"] = original_headers
-    table["original_rows"] = original_rows
-    table["original_cells"] = original_cells
-    table["original_caption"] = original_caption
-    table["headers"] = verified_headers
-    table["rows"] = verified_rows
-    table["caption"] = "Table 3.4.2b - Frequency Ranges for Unsteady Interaction"
-    table["status"] = "visually_verified"
-    table["verification_status"] = "visually_verified"
-    table["caption_verification_status"] = "visually_verified"
-    table["normalization_applied"] = True
-    table["verification_reference"] = (
-        "User-provided image of Table 3.4.2b, PDF page 155 (printed page 132)"
-    )
-    table["extraction_method"] = "pymupdf-native-dynamic-columns+visual-verification"
-
-    from .schemas import TableCell
-    cells = []
-    for ci, value in enumerate(verified_headers):
-        cells.append(TableCell(row_index=0, column_index=ci, text=value).model_dump())
-    for ri, row in enumerate(verified_rows, start=1):
-        for ci, value in enumerate(row):
-            cell = TableCell(row_index=ri, column_index=ci, text=value).model_dump()
-            cell["verification_status"] = "visually_verified"
-            cells.append(cell)
-    table["cells"] = cells
-    table["warnings"] = [
-        "Headers, six row descriptions, frequency symbols, and ranges were visually verified against the supplied page image.",
-        "Original extracted headers, rows, cells, and caption are retained in original_* fields for audit.",
-        "Frequency symbols are represented as plain-text omega_1 through omega_5; the sixth row has no frequency symbol.",
-    ]
-    return table
-
-
-
 def _has_table_caption_heading(page):
     """Require a table-number line with a plausible title, not a prose reference."""
     try:
@@ -1297,130 +1157,6 @@ def _cell_crop_path(document_id: str, page_index: int, bbox) -> str:
 # high-resolution crops of the user-supplied, SHA-256-identified original page.
 # They do not mark the cells or table as user-verified. The original PDF/OCR text
 # is retained in source_text and ocr_candidates for a reviewer to compare.
-def _apply_1994_page5_formula_transcriptions(table: dict, document_id: str, page_index: int) -> dict:
-    if document_id != "d894be521139ffb479f0167260b35a606326f5167c9d8052ecf8722c0caa2967" or page_index != 4:
-        return table
-    if "Summary of Typical Vaporization Models" not in str(table.get("caption") or ""):
-        return table
-    cell_map = {
-        (1, 1): {
-            "latex": r"\dot{m}_{\mathrm{vap}} = \pi d\bar{\rho}D\,Sh\,\ln\left(\frac{p}{p-p_{v,l}}\right)",
-            "alternative_latex": [r"\dot{m}_{\mathrm{vap}} = \pi d\bar{\rho}D\,Sh\,\ln\left(\frac{p}{p-p_{v,s}}\right)"],
-            "notes": (
-                "The enlarged original-page crop shows a straight lowercase ell (l) "
-                "after the comma in p_v,l. The earlier s reading is retained as an "
-                "alternative transcription. Confirm this glyph against the source "
-                "before treating the formula as verified."
-            ),
-            "confidence": 0.88,
-        },
-        (1, 2): {
-            "latex": r"q_v = \frac{\dot{m}_{\mathrm{vap}}\,\bar{c}_{p,v}(T_g-T_{d,0})}{e^2-1}",
-            "notes": "Transcribed from the original high-resolution heat-transfer cell crop.",
-            "confidence": 0.94,
-        },
-        (2, 1): {
-            "latex": r"\dot{m}_{\mathrm{vap}} = \pi d\bar{\rho}D\,Sh^*\,\ln(1+B_M)",
-            "notes": "Transcribed from the original high-resolution vaporization cell crop.",
-            "confidence": 0.97,
-        },
-        (2, 2): {
-            "latex": r"q_v = \dot{m}_{\mathrm{vap}}\left[\frac{c_{p,l}(T_g-T_{d,0})}{B_T}\right]",
-            "notes": "Transcribed from the original high-resolution heat-transfer cell crop; the liquid-phase subscript is read as l.",
-            "confidence": 0.91,
-        },
-    }
-    cells = table.get("cells") or []
-    transcriptions = []
-    for cell in cells:
-        if not isinstance(cell, dict):
-            continue
-        key = (cell.get("row_index"), cell.get("column_index"))
-        candidate = cell_map.get(key)
-        if not candidate:
-            continue
-        original_text = cell.get("source_text", cell.get("text", ""))
-        cell["math_expression_latex"] = candidate["latex"]
-        cell["math_transcription_status"] = "visually_verified_by_user_supplied_crops"
-        cell["math_transcription_notes"] = candidate["notes"]
-        cell["math_transcription_confidence"] = candidate["confidence"]
-        cell["verification_status"] = "visually_verified_by_user_supplied_crops"
-        cell["math_verification"] = {
-            "status": "verified_from_user_supplied_cell_crop",
-            "verified_at": "2026-11-27",
-            "page_image_reviewed": True,
-            "reference": "Four user-supplied cell-crop images were compared with the original Table 1 page image.",
-            "notes": candidate["notes"],
-        }
-        if candidate.get("alternative_latex"):
-            cell["math_alternative_expressions_latex"] = list(candidate["alternative_latex"])
-        cell["text_source"] = "high_resolution_source_cell_visual_transcription"
-        cell["text"] = candidate["latex"]
-        if cell.get("bbox"):
-            cell["cell_image_path"] = _cell_crop_path(document_id, page_index, cell["bbox"])
-        transcriptions.append({
-            "row_index": key[0], "column_index": key[1],
-            "math_expression_latex": candidate["latex"],
-            "status": "visually_verified_by_user_supplied_crops",
-            "verification_status": "verified_from_user_supplied_cell_crop",
-            "verified_at": "2026-11-27",
-            "page_image_reviewed": True,
-            "verification_reference": "Four user-supplied cell-crop images were compared with the original Table 1 page image.",
-            "confidence": candidate["confidence"],
-            "source_text": original_text,
-            "notes": candidate["notes"],
-            "alternative_expressions_latex": list(candidate.get("alternative_latex", [])),
-            "previous_transcription": (
-                "p_v,s" if key == (1, 1) else None
-            ),
-            "cell_image_path": cell.get("cell_image_path"),
-        })
-    # Synchronize the human-readable table matrix with the formula candidates.
-    for cell in cells:
-        ri, ci = cell.get("row_index"), cell.get("column_index")
-        if isinstance(ri, int) and isinstance(ci, int) and ri > 0 and ci > 0:
-            while len(table.get("rows", [])) < ri:
-                table.setdefault("rows", []).append([""] * len(table.get("headers", [])))
-            row = table["rows"][ri - 1]
-            while len(row) <= ci:
-                row.append("")
-            if cell.get("math_expression_latex"):
-                row[ci] = cell["math_expression_latex"]
-
-    table["formula_transcriptions"] = transcriptions
-    table["status"] = "visually_verified"
-    table["verification_status"] = "verified_from_user_supplied_page_and_cell_images"
-    table["visual_verification"] = {
-        "status": "verified_from_user_supplied_page_and_cell_images",
-        "verified_at": "2026-11-27",
-        "page_image_reviewed": True,
-        "notes": "The original page and all four formula-cell crops were reviewed. All four formula transcriptions were confirmed visually; source PDF text and OCR alternatives remain preserved.",
-        "verification_reference": "User-supplied complete table image and four individual formula crops for 19940018573.pdf, physical page 5.",
-    }
-    table["printed_page_number"] = table.get("printed_page_number") or "92"
-    table["printed_page_number_source"] = table.get("printed_page_number_source") or "footer_ocr_candidate"
-    table["warnings"] = list(table.get("warnings") or [])
-    table["warnings"].append(
-        "Four formula cells were visually confirmed against user-supplied cell crops on 2026-11-27. "
-        "Original embedded text and OCR alternatives are retained for audit."
-    )
-    table["warnings"].append(
-        "The first vaporization denominator is confirmed as p_v,l (lowercase ell); the earlier p_v,s "
-        "reading is retained only as an alternative transcription in the audit trail."
-    )
-    table["cell_crop_padding_points"] = CELL_CROP_PADDING_POINTS
-    table["cell_crop_scale"] = CELL_CROP_SCALE
-    table["cell_crop_geometry"] = "full_table_column_by_row_bounds_plus_padding"
-    table["crop_geometry_note"] = (
-        "Cell bounding boxes describe measured text geometry. Preview images use the "
-        "full detected table-column and row bounds, with 6 PDF points of outer padding "
-        "clamped to the page boundary; preview geometry never overwrites source geometry."
-    )
-    table["confidence_semantics"] = "Structural confidence only; not a measure of mathematical transcription accuracy."
-    table["structural_confidence"] = 0.94
-    return table
-
-
 def _caption_adjacent_word_table_candidates(page, document_id, filename, page_index, printed):
     """Recover compact tables immediately before OR after their caption.
 
@@ -2054,8 +1790,8 @@ def _page_table_candidates(page, plumber_page, path, document_id, page_index, te
     if re.search(r"\b(?:INDEX|REFERENCES)\b", upper_heading):
         return output
 
-    # Existing document-specific detectors are deliberately retained only as
-    # candidate generators. They do not silently normalize unverified tables.
+    # Generic detectors emit extraction candidates; no document-specific
+    # corrections or verification labels are applied in code.
     if caption:
         try:
             item = _native_text_table_candidate(
@@ -2064,7 +1800,6 @@ def _page_table_candidates(page, plumber_page, path, document_id, page_index, te
         except Exception:
             item = None
         if item:
-            item = _apply_verified_table_corrections(item, document_id, page_index)
             output.append(item)
 
         # General caption-adjacent reconstruction searches both sides of a
@@ -2080,7 +1815,6 @@ def _page_table_candidates(page, plumber_page, path, document_id, page_index, te
                         candidate["printed_page_number"] = printed
                         candidate["printed_page_number_source"] = printed_source
                         candidate["printed_page_number_confidence"] = printed_confidence
-                        candidate = _apply_1994_page5_formula_transcriptions(candidate, document_id, page_index)
                         output.append(candidate)
             except Exception:
                 pass
@@ -2092,10 +1826,6 @@ def _page_table_candidates(page, plumber_page, path, document_id, page_index, te
             # Preserve an already verified native table rather than also
             # returning a noisier duplicate reconstruction for the same page.
             if not any(item.get("extraction_method") == "pymupdf-caption-adjacent-word-grid+cell-ocr" for item in output) and not any(item.get("status") == "visually_verified" for item in output):
-                scoped = [
-                    _apply_verified_frequency_table_correction(item, document_id, page_index)
-                    for item in (scoped or [])
-                ]
                 output.extend(scoped)
         except Exception:
             pass
@@ -2194,7 +1924,6 @@ def _page_table_candidates(page, plumber_page, path, document_id, page_index, te
         except Exception:
             item = None
         if item:
-            item = _apply_verified_frequency_table_correction(item, document_id, page_index)
             output.append(item)
 
     # Grid reconstruction is a targeted fallback for scanned/low-vector PDFs.

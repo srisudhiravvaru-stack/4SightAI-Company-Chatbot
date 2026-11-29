@@ -1,4 +1,6 @@
-import { extractRequestedSourceFiles, resolveComparisonPapers } from "./research-intent.js";
+import { normalizePaperIdentity, resolveComparisonPapers } from "./research-identity.js";
+import { detectExtractionIntent, collectPlannerPaperHints, planExtractionSubtasks } from "./assets/extraction-intent.js"; // 4SIGHT-ASSET-INTEGRATION
+import { ASSET_TOOL_NAMES, assetEvidenceForLlm, assetEvidenceStatus, buildAssetReply, composeAssetReply } from "./assets/extraction-formatter.js";
 
 
 /**
@@ -15,22 +17,11 @@ import { extractRequestedSourceFiles, resolveComparisonPapers } from "./research
  */
 
 const PLANNER_SYSTEM =
-  "You are the planning engine of 4SightAI. Break complex questions " +
-  "into focused research tasks. Use available tools when appropriate. " +
+  "You are the single execution planner for every 4SightAI request. Convert the user's actual intent and conversation context into one complete execution plan. " +
+  "Use available tools when research, retrieval, comparison, extraction or calculation is needed. For greetings, capability questions or out-of-scope requests, create one tool-free response task. " +
   "For NASA research, search the NASA database and retrieve original " +
   "paper passages. Never invent filenames, page numbers or evidence. " +
   "Return only valid JSON.";
-
-const ROUTER_SYSTEM = [
-  "You are an adaptive execution router for a NASA technical research assistant.",
-  "Decide the execution strategy from the actual work required, not from keywords, message length, punctuation, or fixed phrase patterns.",
-  "Use simple mode when the request can be answered reliably with one direct operation, such as one focused retrieval followed by a concise answer, or a straightforward explanation of one retrieved passage.",
-  "Use complex mode when fulfilling the request requires multiple dependent research operations, synthesis across multiple papers or evidence sets, a multi-step investigation, or one or more specialized research tools/calculations.",
-  "Consider the user's latest message together with the supplied conversation history. Resolve references to earlier papers, results, parameters, and requests before deciding.",
-  "Do not classify a request as complex merely because it is long, or as simple merely because it is short.",
-  "Do not decide whether the topic is allowed or whether evidence exists; source-scope and evidence validation are separate safeguards.",
-  "Return only valid JSON with keys: mode (simple or complex), rationale (one short sentence), and required_operations (array of concise operation descriptions)."
-].join(" ");
 
 const TOOL_ARGS_SYSTEM =
   "Generate valid JSON arguments for the specified native research tool. Follow its " +
@@ -46,8 +37,7 @@ const WORKER_SYSTEM =
   "Never fill missing cells, repair unreadable symbols or infer unobserved content.";
 
 const SYNTH_SYSTEM =
-  "You are the 4SightAI NASA research assistant. Answer only the exact question asked, " +
-  "using the supplied NASA evidence. Preserve exact NASA PDF filenames and relevant page numbers. " +
+  "You are the 4SightAI research assistant. Answer the exact request represented by the plan. For research answers, use only supplied NASA evidence and preserve exact NASA PDF filenames and relevant page numbers. For greetings or capability questions, answer briefly and conversationally. For out-of-scope requests, explain the NASA research scope and invite a relevant question. " +
   "Never invent citations or claim failed tools succeeded. Do not add summaries, coverage tables, " +
   "recommendations, background explanations, or instructions for accessing papers unless explicitly requested. " +
   "For paper-finding requests, return only paper title, year when present in evidence, exact PDF filename, " +
@@ -253,6 +243,22 @@ function papersFromDependentResults(dependentResults = []) {
   });
 }
 
+function explicitPaperIdentities(question = "") {
+  const text = String(question ?? "");
+  const years = [...new Set([...text.matchAll(/\b(?:19|20)\d{2}\b/g)]
+    .map((match) => Number(match[0])).filter((year) => year >= 1900 && year <= 2099))];
+  const sourceFiles = [...new Set([...text.matchAll(/\b\d{11}\.pdf\b/gi)]
+    .map((match) => match[0]))];
+  return { years, sourceFiles };
+}
+
+function isCompleteInventoryRequest(question = "") {
+  const text = String(question ?? "").toLowerCase();
+  return /\b(all|every|entire|complete)\b/.test(text) &&
+    /\b(indexed|index|collection|catalog|catalogue)\b/.test(text) &&
+    /\b(papers?|documents?|records?)\b/.test(text);
+}
+
 function sourceReferencesFromToolPayload(payload, domain = "NASA") {
   let data = payload;
 
@@ -357,21 +363,6 @@ export function validateToolArguments(spec, args) {
     }
   }
   return true;
-}
-
-export function validateRoutingDecision(decision) {
-  const mode = String(decision?.mode || "").toLowerCase();
-  if (!["simple", "complex"].includes(mode)) {
-    throw new Error("Router decision must specify mode simple or complex.");
-  }
-  const operations = Array.isArray(decision.required_operations)
-    ? decision.required_operations.filter((item) => typeof item === "string").slice(0, 8)
-    : [];
-  return {
-    mode,
-    rationale: typeof decision.rationale === "string" ? decision.rationale.slice(0, 300) : "",
-    required_operations: operations,
-  };
 }
 
 export function validatePlan(
@@ -487,23 +478,9 @@ function readableToolEvidence(toolName, rawResult) {
     const rows = Array.isArray(data) ? data : Array.isArray(data?.results) ? data.results : [];
     return rows.map((paper, index) => `MATCH ${index + 1}: ${paper.title || "Untitled"} (${paper.year || "year unknown"})\nSOURCE: ${paper.sourceFile || "unknown"} | PDF pages ${paper.pageStart ?? "?"}-${paper.pageEnd ?? paper.pageStart ?? "?"}\nEVIDENCE: ${shorten(paper.content || "", 1800)}`).join("\n\n") || "No matching indexed NASA passages were found.";
   }
-  if (["extractResearchTables", "extractResearchEquations", "extractResearchFigures"].includes(toolName)) {
-    const kind = toolName === "extractResearchTables" ? "tables" : toolName === "extractResearchEquations" ? "equations" : "figures";
-    const rows = Array.isArray(data?.[kind]) ? data[kind] : Array.isArray(data?.candidates) ? data.candidates : [];
-    if (!rows.length) return `PDF extraction status: ${data?.status || "no candidates"}. ${data?.warning || data?.message || "No structured candidates were returned."}`;
-    return rows.slice(0, 30).map((item, index) => {
-      const page = item.pdf_page_number ?? item.page ?? (Number.isInteger(item.page_index) ? item.page_index + 1 : "unknown");
-      const verified = item.humanVerified === true && item.evidenceEligible === true;
-      const evidenceLabel = verified
-        ? "HUMAN-VERIFIED SOURCE-PAGE REVIEW"
-        : "UNVERIFIED MACHINE CANDIDATE — NOT ELIGIBLE AS ESTABLISHED EVIDENCE";
-      const source = item.sourceFile || data?.sourceFile || "source filename unavailable";
-      if (kind === "tables") {
-        const grid = Array.isArray(item.rows) ? item.rows.map((row) => Array.isArray(row) ? row.join(" | ") : String(row ?? "")).join("\n") : "No structured rows returned.";
-        return `TABLE ${index + 1} | ${source} | PDF page ${page} | ${evidenceLabel} | ${item.status || "candidate"}\n${item.caption || "Caption not detected"}\n${grid}`;
-      }
-      return `${kind.slice(0, -1).toUpperCase()} ${index + 1} | ${source} | PDF page ${page} | ${evidenceLabel} | ${item.status || "candidate"}\n${item.raw_text || item.equationText || item.caption || item.text || "No text captured."}`;
-    }).join("\n\n") + (data?.warning ? `\n\nNOTE: ${data.warning}` : "");
+  if (ASSET_TOOL_NAMES.has(toolName)) {
+    // 4SIGHT-ASSET-INTEGRATION: compact, honest evidence; the complete listing is attached to the reply deterministically.
+    return assetEvidenceForLlm(toolName, data);
   }
   if (toolName === "buildResearchTimeline") {
     const rows = Array.isArray(data) ? data : [];
@@ -517,21 +494,9 @@ function readableToolEvidence(toolName, rawResult) {
 }
 
 function extractionEvidenceStatus(toolName, rawResult) {
-  if (!["extractResearchTables", "extractResearchEquations", "extractResearchFigures"].includes(toolName)) return null;
-  let data = rawResult;
-  if (typeof rawResult === "string") {
-    try { data = JSON.parse(rawResult); } catch { return "UNVERIFIED_EXTRACTION_OUTPUT"; }
-  }
-  const kind = toolName === "extractResearchTables" ? "tables" : toolName === "extractResearchEquations" ? "equations" : "figures";
-  const rows = Array.isArray(data?.[kind]) ? data[kind]
-    : Array.isArray(data?.items) ? data.items
-      : Array.isArray(data?.candidates) ? data.candidates
-        : Array.isArray(data) ? data : [];
-  if (!rows.length) return "NO_EXTRACTION_CANDIDATES";
-  const verified = rows.filter((item) => item?.humanVerified === true && item?.evidenceEligible === true).length;
-  if (verified === rows.length) return `HUMAN_VERIFIED (${verified}/${rows.length})`;
-  if (verified > 0) return `MIXED — ${verified}/${rows.length} HUMAN-VERIFIED; REMAINDER UNVERIFIED`;
-  return `UNVERIFIED MACHINE CANDIDATES (${rows.length}); NOT ELIGIBLE AS ESTABLISHED EVIDENCE`;
+  // 4SIGHT-ASSET-INTEGRATION
+  if (!ASSET_TOOL_NAMES.has(toolName)) return null;
+  return assetEvidenceStatus(rawResult);
 }
 
 function naturalLanguageAnswer(text, fallbackEvidence = "") {
@@ -559,7 +524,6 @@ export function createOrchestrator({
   listTopics = async () => [],
   tools = null,
   plannerModel,
-  routerModel,
   synthModel,
   supportEmail = "support@4sightai.com",
   maxParallel = 3,
@@ -583,10 +547,6 @@ export function createOrchestrator({
 
   const planner = keys.includes(plannerModel)
     ? plannerModel
-    : keys[0];
-
-  const router = keys.includes(routerModel)
-    ? routerModel
     : keys[0];
 
   const forcedSynth = keys.includes(synthModel)
@@ -668,148 +628,252 @@ export function createOrchestrator({
     );
   }
 
-  async function shouldOrchestrate(question, signal, history = []) {
-    const specs = toolSpecs("NASA");
-    const recentHistory = Array.isArray(history)
-      ? history.slice(-10).map((item) => ({
-          role: item?.role === "assistant" || item?.role === "bot" ? "assistant" : "user",
-          content: String(item?.content ?? item?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 700),
-        })).filter((item) => item.content)
-      : [];
+  
+async function makePlan(question, signal, domain = "NASA", history = []) {
+  const specs = toolSpecs(domain);
+  const primaryModel = planner;
 
-    const toolCatalog = specs.map((tool) => ({
-      name: tool.name,
-      description: shorten(tool.description, 180),
-    }));
+  // Handle comparisons with explicit paper identities without
+  // calling the LLM planner.
+  const comparisonTool = specs.find(
+    (tool) => tool.name === "compareNasaPapers"
+  );
 
-    const prompt = [
-      "RECENT CONVERSATION:",
-      recentHistory.length
-        ? recentHistory.map((item) => `${item.role}: ${item.content}`).join("\n")
-        : "(no previous conversation)",
-      "",
-      "LATEST STANDALONE QUESTION:",
-      String(question ?? "").trim(),
-      "",
-      "AVAILABLE NASA RESEARCH TOOLS:",
-      JSON.stringify(toolCatalog),
-      "",
-      "Choose the execution strategy based on the operations actually needed. If a specialized tool is required, choose complex mode. Do not invent tool names."
-    ].join("\n");
+  const explicit = explicitPaperIdentities(question);
 
-    let routerRaw = "";
+  const isComparison =
+    /\b(compare|comparison|contrast|versus|vs\.?)\b/i.test(question);
 
-    try {
-      const response = await callWithFallback(
-        router,
-        ROUTER_SYSTEM,
-        prompt,
-        signal,
-        "adaptive routing"
-      );
+  const hasTwoExplicitIdentities =
+    explicit.years.length + explicit.sourceFiles.length >= 2;
 
-      routerRaw = String(response.text ?? "");
-      const decision = validateRoutingDecision(extractJson(routerRaw));
+  if (
+    domain === "NASA" &&
+    comparisonTool &&
+    isComparison &&
+    hasTwoExplicitIdentities
+  ) {
+    const plan = {
+      task_summary:
+        "Compare the explicitly identified indexed NASA research papers.",
+      primary_model: primaryModel,
+      subtasks: [
+        {
+          id: "explicit-paper-comparison",
+          title: "Compare exact indexed NASA papers",
+          instruction:
+            "Compare the explicitly identified NASA papers using retrieved original indexed passages. Preserve exact PDF filenames and page references.",
+          search_query: "",
+          depends_on: [],
+          model: primaryModel,
+          tool: "compareNasaPapers",
+          requestedYears: explicit.years,
+          sourceFiles: explicit.sourceFiles,
+          paperTitles: [],
+          paperReferences: [],
+          pageStart: null,
+          pageEnd: null,
+          reason:
+            "The user explicitly identified at least two papers.",
+        },
+      ],
+    };
 
-      log(
-        `Router ${response.model} selected ${decision.mode}: ` +
-        `${shorten(decision.rationale || "no rationale supplied", 180)}; ` +
-        `operations=${decision.required_operations.join("; ")}`
-      );
+    log(
+      `deterministic comparison: years=${explicit.years.join(",")}; files=${explicit.sourceFiles.join(",")}`
+    );
 
-      return decision.mode === "complex";
-    } catch (error) {
-      // Diagnostic only: capture the model output that failed JSON validation.
-      // Keep the log bounded so malformed/verbose model responses cannot flood logs.
-      if (routerRaw) {
-        log(`Router raw response (truncated): ${shorten(routerRaw, 1500)}`);
-      }
-
-      // Safe failure: avoid launching an agent plan based on guessed keywords.
-      // The scoped direct-RAG path still enforces NASA evidence rules.
-      log(`Router unavailable; using direct NASA RAG path: ${error.message}`);
-      return false;
-    }
+    return validatePlan(
+      plan,
+      keys,
+      primaryModel,
+      4,
+      specs.map((tool) => tool.name)
+    );
   }
 
-  async function makePlan(question, signal, domain = "NASA", history = []) {
-    // The LLM planner is the source of task/operation selection. Deterministic
-    // checks remain in task validation and tool execution, not intent classification.
-    const catalog = keys
-      .map(key => `- "${key}": ${shorten(models[key].description || "", 90)}`)
-      .join("\n");
+  // Normal LLM planning continues for all other requests.
+  const catalog = keys
+    .map(
+      (key) =>
+        `- "${key}": ${shorten(models[key].description || "", 90)}`
+    )
+    .join("\n");
 
-    const topics =
-      (await listTopics().catch(() => [])).slice(0, 18).map(item => shorten(item, 90)).join("; ") ||
-      "(unknown)";
+  const topics =
+    (await listTopics().catch(() => []))
+      .slice(0, 18)
+      .map((item) => shorten(item, 90))
+      .join("; ") || "(unknown)";
 
-    const specs = toolSpecs(domain);
+  const toolBlock = specs.length
+    ? "\nAVAILABLE TOOLS:\n" +
+      specs
+        .map(
+          (tool) =>
+            `- ${tool.name}: ${shorten(tool.description, 110)}; schema: ${shorten(JSON.stringify(tool.inputSchema || {}), 180)}`
+        )
+        .join("\n")
+    : "";
 
-    const toolBlock = specs.length
-      ? "\nAVAILABLE TOOLS:\n" +
-        specs.map(
-          tool =>
-            `- ${tool.name}: ${shorten(tool.description, 110)}; ` +
-            `schema: ${shorten(JSON.stringify(tool.inputSchema || {}), 180)}`
-        ).join("\n")
-      : "";
-
-    const prompt =
-      `APPROVED SOURCE DOMAIN:\n${domain}\n\n` +
-      `RECENT CONVERSATION CONTEXT:\n${compactConversationHistory(history).map((item) => `${item.role}: ${item.content}`).join("\n") || "(none)"}\n\n` +
-      `CUSTOMER QUESTION:\n${question}\n\n` +
-      `KNOWLEDGE BASE TOPICS:\n${topics}\n\n` +
-      `AVAILABLE MODELS:\n${catalog}\n` +
-      toolBlock +
-      "\n\nPLANNING RULES:\n" +
-      "- Create only the tasks required by the user's exact request. Do not create metadata or passage-retrieval tasks for a paper-discovery-only request.\n" +
-      "- For a request only to find/list/show papers, use one searchNasaByFilters task and stop.\n" +
-      "- Do not add summary, coverage, or access instructions unless explicitly requested.\n" +
-      "- Give research tasks a focused search_query.\n" +
-      `- The permitted source domain is ${domain}; do not use tools or retrieval from another domain.\n` +
-        "- Use NASA search and NASA research tools only.\n" +
-      "- Create a later passage retrieval task when original passages are requested.\n" +
-      "- The passage task must depend on the NASA search task.\n" +
-      "- Never guess a NASA source filename or page number.\n" +
-      "- Use the actual sourceFile returned by the search tool.\n" +
-      "- Do not create a final synthesis subtask.\n\n" +
-      "Return only this JSON structure:\n" +
-      JSON.stringify({
+  const prompt =
+    `APPROVED SOURCE DOMAIN:\n${domain}\n\n` +
+    `RECENT CONVERSATION CONTEXT:\n${compactConversationHistory(history)
+      .map((item) => `${item.role}: ${item.content}`)
+      .join("\n") || "(none)"}\n\n` +
+    `CUSTOMER QUESTION:\n${question}\n\n` +
+    `KNOWLEDGE BASE TOPICS:\n${topics}\n\n` +
+    `AVAILABLE MODELS:\n${catalog}\n` +
+    toolBlock +
+    "\n\nPLANNING RULES:\n" +
+    "- Create only the tasks required by the user's exact request.\n" +
+    "- For greetings, thanks, assistant capability questions, or out-of-scope requests, create exactly one tool-free task.\n" +
+    "- For every NASA research question, create the required ChromaDB retrieval and/or native research tool tasks.\n" +
+    "- For a request to list ALL/EVERY currently indexed NASA papers, use buildResearchTimeline, never top-N semantic search.\n" +
+    "- For comparison requests with explicit publication years, put every year in requestedYears on compareNasaPapers.\n" +
+    "- For a request only to find/list/show a subset of papers, use one searchNasaByFilters task and stop.\n" +
+    "- Do not add summary, coverage, or access instructions unless explicitly requested.\n" +
+    "- Give research tasks a focused search_query.\n" +
+    `- The permitted source domain is ${domain}.\n` +
+    "- Use NASA search and NASA research tools only.\n" +
+    "- Never guess a NASA source filename or page number.\n" +
+    "- Return structured identity fields when the question explicitly names years, filenames or titles.\n" +
+    "- Do not create a final synthesis subtask.\n\n" +
+    "Return only this JSON structure:\n" +
+    JSON.stringify(
+      {
         task_summary: "one sentence",
         primary_model: keys[0],
         subtasks: [
           {
             id: "t1",
-            title: "Research search",
+            title: "Research task",
             search_query: "focused search query",
             instruction: "what to find",
             depends_on: [],
             model: keys[0],
             tool: specs[0]?.name || "",
+            requestedYears: [],
+            sourceFiles: [],
+            paperTitles: [],
+            paperReferences: [],
+            pageStart: null,
+            pageEnd: null,
             reason: "why this task is needed",
           },
         ],
-      }, null, 2);
-
-    const { text, model } = await callWithFallback(
-      planner,
-      PLANNER_SYSTEM,
-      prompt,
-      signal,
-      "planning"
+      },
+      null,
+      2
     );
 
-    const validated = validatePlan(
-      extractJson(text),
-      keys,
-      model,
-      4,
-      specs.map(tool => tool.name)
-    );
+  const { text, model } = await callWithFallback(
+    planner,
+    PLANNER_SYSTEM,
+    prompt,
+    signal,
+    "planning"
+  );
 
-    log(`validated plan tasks=${validated.subtasks.length}; tools=${validated.subtasks.map(task => task.tool || "worker").join(",")}`);
-    return validated;
+  const validated = validatePlan(
+    extractJson(text),
+    keys,
+    model,
+    4,
+    specs.map((tool) => tool.name)
+  );
+
+  if (
+    domain === "NASA" &&
+    isCompleteInventoryRequest(question) &&
+    specs.some(
+      (tool) => tool.name === "buildResearchTimeline"
+    )
+  ) {
+    validated.subtasks = [
+      {
+        id: "complete-nasa-inventory",
+        title: "List complete indexed NASA paper inventory",
+        instruction:
+          "Return every indexed NASA paper with exact title, publication year, source PDF filename, and indexed page count.",
+        search_query: "",
+        depends_on: [],
+        model: validated.primary_model,
+        tool: "buildResearchTimeline",
+      },
+    ];
   }
+
+  // Explicit-paper extraction should resolve identities from the authoritative
+  // inventory directly. Do not let the planner insert metadata tasks that
+  // require a preceding semantic-search result when the user already named
+  // publication years or exact NASA PDF filenames.
+  const explicitExtraction = explicitPaperIdentities(question);
+  const equationExtractionRequested =
+    /\b(equation|equations|formula|formulas)\b/i.test(question) &&
+    /\b(extract|find|list|show|identify|calculate|use|what)\b/i.test(question);
+  const equationTool = specs.find(
+    (tool) => tool.name === "extractResearchEquations"
+  );
+
+  if (
+    domain === "NASA" &&
+    !isCompleteInventoryRequest(question) &&
+    equationExtractionRequested &&
+    equationTool &&
+    (explicitExtraction.years.length || explicitExtraction.sourceFiles.length)
+  ) {
+    const identities = explicitExtraction.sourceFiles.length
+      ? explicitExtraction.sourceFiles.map((sourceFile) => ({ sourceFile }))
+      : explicitExtraction.years.map((year) => ({ year }));
+
+    validated.subtasks = identities.map((identity, index) => ({
+      id: `explicit-equation-extraction-${index + 1}`,
+      title: identity.year
+        ? `Extract equations from the ${identity.year} NASA paper`
+        : `Extract equations from ${identity.sourceFile}`,
+      instruction:
+        "Extract equation candidates from this exact indexed NASA paper. Preserve the equation text, variable definitions when present, PDF page number, and exact source filename. Do not invent missing symbols, units, or parameters.",
+      search_query: "",
+      depends_on: [],
+      model: validated.primary_model,
+      tool: "extractResearchEquations",
+      ...(identity.year ? { requestedYears: [identity.year] } : {}),
+      ...(identity.sourceFile ? { sourceFiles: [identity.sourceFile] } : {}),
+      pageStart: null,
+      pageEnd: null,
+    }));
+
+    log(
+      `deterministic equation extraction: ${identities.map((item) => item.year || item.sourceFile).join(",")}`
+    );
+  }
+
+  // 4SIGHT-ASSET-INTEGRATION: "list / show / extract all equations, tables or figures" is answered from the
+  // stored, de-duplicated asset catalog (complete, source-referenced), not by top-k search or LLM paraphrase.
+  const extractionIntent = detectExtractionIntent(question);
+  if (
+    domain === "NASA" &&
+    extractionIntent.enumerate &&
+    specs.some((tool) => tool.name === "listResearchAssets")
+  ) {
+    validated.subtasks = planExtractionSubtasks(
+      extractionIntent,
+      collectPlannerPaperHints(validated.subtasks),
+      validated.primary_model
+    );
+    log(`deterministic asset listing: kinds=${extractionIntent.kinds.join(",")}`);
+  }
+
+  log(
+    `validated plan tasks=${validated.subtasks.length}; tools=${validated.subtasks
+      .map((task) => task.tool || "worker")
+      .join(",")}`
+  );
+
+  return validated;
+}
+
 
   async function runToolSubtask(
     sub,
@@ -859,89 +923,55 @@ export function createOrchestrator({
         log(`${sub.id}: prepared deterministic NASA search query`);
       }
 
-      // Resolve metadata by the explicitly named source file first, validating it
-      // against the authoritative NASA inventory. Dependent search results are a fallback.
+      // Metadata lookup must use a filename returned by a dependent search.
       else if (spec.name === "getNasaPaperMetadata") {
-        const requestedFiles = extractRequestedSourceFiles(
-          `${question}\n${sub.instruction || ""}`
-        );
-        const plannedSourceFile =
-          typeof sub.sourceFile === "string" ? sub.sourceFile.trim() : "";
-        const priorPaper = findNasaPaperInPrior(prior);
-
-        if (
-          plannedSourceFile &&
-          requestedFiles.length > 0 &&
-          !requestedFiles.some((file) => file.toLowerCase() === plannedSourceFile.toLowerCase())
-        ) {
-          throw new Error(
-            `Planner-selected source ${plannedSourceFile} does not match the user's explicit PDF reference.`
-          );
+        const paper = findNasaPaperInPrior(prior);
+        if (!paper?.sourceFile) {
+          throw new Error("No verified sourceFile found in dependent NASA search results.");
         }
-
-        if (requestedFiles.length > 1 && !plannedSourceFile) {
-          throw new Error(
-            `Metadata lookup found multiple PDF references (${requestedFiles.join(", ")}). Resolve one exact paper before requesting metadata.`
-          );
-        }
-
-        const candidateSourceFile =
-          plannedSourceFile ||
-          (requestedFiles.length === 1 ? requestedFiles[0] : "") ||
-          priorPaper?.sourceFile ||
-          "";
-
-        if (!candidateSourceFile) {
-          throw new Error(
-            "Metadata lookup needs an exact PDF filename or a verified paper returned by a dependent NASA search."
-          );
-        }
-        if (!/^\d{11}\.pdf$/i.test(candidateSourceFile)) {
-          throw new Error(`Invalid NASA source identity: ${candidateSourceFile}`);
-        }
-
-        const inventoryRaw = await tools.call("buildResearchTimeline", {}, signal);
-        let inventory;
-        try {
-          inventory = typeof inventoryRaw === "string"
-            ? JSON.parse(inventoryRaw)
-            : inventoryRaw;
-        } catch {
-          throw new Error("NASA paper inventory returned invalid data; metadata lookup was stopped.");
-        }
-        if (!Array.isArray(inventory)) {
-          throw new Error("The authoritative NASA paper inventory is unavailable.");
-        }
-
-        const verifiedPaper = inventory.find(
-          (paper) =>
-            typeof paper?.sourceFile === "string" &&
-            paper.sourceFile.toLowerCase() === candidateSourceFile.toLowerCase()
-        );
-        if (!verifiedPaper) {
-          throw new Error(
-            `The exact source file ${candidateSourceFile} is not in the indexed NASA inventory. No substitute was selected.`
-          );
-        }
-
-        args = { sourceFile: verifiedPaper.sourceFile };
-        log(`${sub.id}: prepared metadata lookup for verified source ${args.sourceFile}`);
+        args = { sourceFile: paper.sourceFile };
+        log(`${sub.id}: prepared metadata lookup for ${args.sourceFile}`);
       }
+
+      // 4SIGHT-ASSET-INTEGRATION: catalog listing arguments come from the validated plan, never from an LLM.
+      else if (spec.name === "listResearchAssets" && sub.assetArgs && typeof sub.assetArgs === "object") {
+        args = { ...sub.assetArgs };
+        log(`${sub.id}: prepared listResearchAssets ${JSON.stringify(args)}`);
+      }
+
       // Equation/table extraction must use a filename returned by a dependent NASA search.
       else if (["extractResearchEquations", "extractResearchTables", "extractResearchFigures"].includes(spec.name)) {
-        const exact = extractRequestedSourceFiles(question);
+        const exact = Array.isArray(sub.sourceFiles) ? sub.sourceFiles.filter((value) => typeof value === "string" && /^\d{11}\.pdf$/i.test(value.trim())).map((value) => value.trim()) : [];
         const inventoryRaw = await tools.call("buildResearchTimeline", {}, signal);
         let inventory;
         try { inventory = typeof inventoryRaw === "string" ? JSON.parse(inventoryRaw) : inventoryRaw; }
         catch { throw new Error("NASA inventory returned invalid data; extraction was stopped."); }
         if (!Array.isArray(inventory)) throw new Error("The authoritative NASA paper inventory is unavailable.");
         let sourceFile = exact.length === 1 ? exact[0] : sub.sourceFile;
-        if (!sourceFile && Number.isInteger(sub.requestedYear)) {
-          const matches = inventory.filter((paper) => Number(paper.year) === sub.requestedYear);
+        const requestedTitles = Array.isArray(sub.paperTitles)
+          ? sub.paperTitles.filter((value) => typeof value === "string" && value.trim()).map(normalizePaperIdentity)
+          : [];
+        if (!sourceFile && requestedTitles.length) {
+          const titleMatches = inventory.filter((paper) => {
+            const title = normalizePaperIdentity(paper.title);
+            return requestedTitles.some((requested) => title === requested || title.includes(requested) || requested.includes(title));
+          });
+          if (titleMatches.length !== 1) {
+            throw new Error(titleMatches.length === 0
+              ? "No indexed NASA paper matches the title extracted by the LLM planner."
+              : `The LLM-extracted title is ambiguous across indexed papers: ${titleMatches.map((paper) => `${paper.title} (${paper.sourceFile})`).join("; ")}.`);
+          }
+          sourceFile = titleMatches[0].sourceFile;
+        }
+        const requestedYears = Array.isArray(sub.requestedYears)
+          ? sub.requestedYears.map(Number).filter((year) => Number.isInteger(year) && year >= 1900 && year <= 2099)
+          : (Number.isInteger(sub.requestedYear) ? [sub.requestedYear] : []);
+        if (!sourceFile && requestedYears.length === 1) {
+          const matches = inventory.filter((paper) => Number(paper.year) === requestedYears[0]);
           if (matches.length !== 1) {
             throw new Error(matches.length === 0
-              ? `No indexed NASA paper matches publication year ${sub.requestedYear}. No other year was substituted.`
-              : `Publication year ${sub.requestedYear} maps to multiple indexed papers. Specify an exact title or PDF filename: ${matches.map((paper) => `${paper.title} (${paper.sourceFile})`).join("; ")}.`);
+              ? `No indexed NASA paper matches publication year ${requestedYears[0]}. No other year was substituted.`
+              : `Publication year ${requestedYears[0]} maps to multiple indexed papers. The LLM planner must resolve an exact title or PDF filename: ${matches.map((paper) => `${paper.title} (${paper.sourceFile})`).join("; ")}.`);
           }
           sourceFile = matches[0].sourceFile;
         }
@@ -955,14 +985,10 @@ export function createOrchestrator({
         if (!inventory.some((paper) => paper.sourceFile?.toLowerCase() === sourceFile.toLowerCase())) {
           throw new Error(`The exact source file ${sourceFile} is not in the indexed inventory. No substitute was selected.`);
         }
-        args = { sourceFile, limit: 30 };
-        const pageRange = String(sub.instruction || question).match(/\bpages?\s+(\d+)(?:\s*[-–]\s*(\d+))?/i);
-        if (pageRange) {
-          args.pageStart = Number(pageRange[1]);
-          args.pageEnd = Number(pageRange[2] || pageRange[1]);
-        } else if (Number.isInteger(sub.pageStart)) {
+        args = { sourceFile }; // 4SIGHT-ASSET-INTEGRATION: complete stored collection; no silent 30-item cap
+        if (Number.isInteger(sub.pageStart) && sub.pageStart >= 1) {
           args.pageStart = sub.pageStart;
-          args.pageEnd = Number.isInteger(sub.pageEnd) ? sub.pageEnd : sub.pageStart;
+          args.pageEnd = Number.isInteger(sub.pageEnd) && sub.pageEnd >= sub.pageStart ? sub.pageEnd : sub.pageStart;
         }
         log(`${sub.id}: prepared ${spec.name} for verified source ${args.sourceFile}`);
       }
@@ -975,7 +1001,16 @@ export function createOrchestrator({
         try { inventory = typeof inventoryRaw === "string" ? JSON.parse(inventoryRaw) : inventoryRaw; }
         catch { throw new Error("NASA paper inventory returned invalid data; comparison was stopped."); }
         const candidates = papersFromDependentResults(dependentResults);
-        const resolution = resolveComparisonPapers(question, inventory, candidates);
+        const explicit = explicitPaperIdentities(question);
+        const resolution = resolveComparisonPapers(
+          inventory,
+          candidates,
+          {
+            sourceFiles: [...(Array.isArray(sub.sourceFiles) ? sub.sourceFiles : []), ...explicit.sourceFiles],
+            years: [...(Array.isArray(sub.requestedYears) ? sub.requestedYears : []), ...explicit.years],
+            paperTitles: Array.isArray(sub.paperTitles) ? sub.paperTitles : [],
+          }
+        );
         args = { sourceFiles: resolution.selected.map((paper) => paper.sourceFile), perPaperLimit: 6 };
         log(`${sub.id}: resolved ${args.sourceFiles.length} exact papers by ${resolution.matchedBy}: ${args.sourceFiles.join(", ")}`);
       }
@@ -1336,7 +1371,7 @@ export function createOrchestrator({
     return { text: naturalLanguageAnswer(text, safeEvidence), model };
   }
 
-async function answer(question, signal, { domain = "NASA", history = [] } = {}) {
+async function answer(question, signal, { domain = "NASA", history = [], assetBaseUrl = "" } = {}) {
     const started = Date.now();
 
     const plan = await makePlan(question, signal, domain, history);
@@ -1373,19 +1408,26 @@ async function answer(question, signal, { domain = "NASA", history = [] } = {}) 
 
     const synthesisStarted = Date.now();
 
-    const synthesis = await synthesize(
-      question,
-      plan,
-      results,
-      signal,
-      domain,
-      history
-    );
+    // 4SIGHT-ASSET-INTEGRATION: complete deterministic listing for asset requests; the LLM never rewrites or truncates it.
+    const assetBundle = buildAssetReply(results, {
+      assetBaseUrl,
+      enumerate: detectExtractionIntent(question).enumerate,
+    });
+    const synthesis = assetBundle?.skipSynthesis
+      ? { text: "", model: "deterministic-asset-formatter" }
+      : await synthesize(
+        question,
+        plan,
+        results,
+        signal,
+        domain,
+        history
+      );
 
     const unverifiedExtractionResults = results.filter((item) =>
       typeof item.evidence_status === "string" && /UNVERIFIED|MIXED/i.test(item.evidence_status)
     );
-    let safeReply = synthesis.text;
+    let safeReply = composeAssetReply(synthesis.text, assetBundle);
     if (unverifiedExtractionResults.length && !/unverified|not verified|verification is pending|pending source-page review/i.test(safeReply)) {
       safeReply = "Source-verification notice: one or more extracted items below are machine-generated candidates and have not been confirmed against the original PDF page. They are not established scientific evidence.\n\n" + safeReply;
     }
@@ -1407,6 +1449,7 @@ async function answer(question, signal, { domain = "NASA", history = [] } = {}) 
     return {
       reply: safeReply,
       sources: uniqueSources,
+      assets: assetBundle?.assets || [],
       plan,
       results,
       ms: Date.now() - started,
@@ -1414,7 +1457,6 @@ async function answer(question, signal, { domain = "NASA", history = [] } = {}) 
   }
 
   return {
-    shouldOrchestrate,
     makePlan,
     executePlan,
     synthesize,

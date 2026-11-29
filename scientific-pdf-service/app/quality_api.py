@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-"""Additive, shadow-mode QA API for 4SightAI v2.4.2.
+"""Collection-wide QA API for 4SightAI v2.4.2.
 
-The QA engine reads registered source PDFs and writes its own reports under
-RESULT_DIR/quality-audits-v242. It never writes MongoDB, asset-extractions,
-metadata, or original PDFs. All machine candidates remain evidence-blocked.
+The QA engine reads registered source PDFs and writes its reports under
+RESULT_DIR/quality-audits-v242. Asset publication is optional and uses the
+PDF service asset-store adapter; it does not mutate original PDFs or MongoDB.
+All newly generated machine candidates remain evidence-blocked.
 """
 
 import hashlib
@@ -291,7 +292,7 @@ def _terminal_quality_status(summary: dict) -> tuple[str, str]:
 
 
 def _run_audit(audit_id: str, records: list[dict], output_dir: Path, config: EngineConfig,
-               result_dir: Path) -> None:
+               result_dir: Path, *, publish_assets: bool = False, asset_publisher=None) -> None:
     started = time.monotonic()
     pdf_paths = [r["pdf_path"] for r in records]
     def progress(state: dict) -> None:
@@ -343,6 +344,12 @@ def _run_audit(audit_id: str, records: list[dict], output_dir: Path, config: Eng
             doc_summary["document_id"] = record["document_id"]
             doc_summary["persisted_review_merge"] = data.get("persisted_review_merge", {})
             doc_summary["persisted_quality_review_history"] = data.get("persisted_quality_review_history", {})
+            if publish_assets:
+                if not callable(asset_publisher):
+                    raise RuntimeError("Asset publication was requested but the PDF service asset publisher is unavailable.")
+                published = asset_publisher(data, record)
+                doc_summary["published_asset_counts"] = published.get("candidate_counts", {})
+                doc_summary["stored_asset_counts"] = published.get("stored_counts", {})
         # Recompute collection summary after review merge.
         summary["persisted_review_merge"] = {
             k: sum(int(d.get("persisted_review_merge", {}).get(k, 0)) for d in summary["documents"])
@@ -352,6 +359,16 @@ def _run_audit(audit_id: str, records: list[dict], output_dir: Path, config: Eng
             k: sum(int(d.get("persisted_quality_review_history", {}).get(k, 0)) for d in summary["documents"])
             for k in ("tables", "equations", "figures")
         }
+        if publish_assets:
+            summary["published_asset_counts"] = {
+                k: sum(int(d.get("published_asset_counts", {}).get(k, 0)) for d in summary["documents"])
+                for k in ("tables", "equations", "figures")
+            }
+            summary["stored_asset_counts"] = {
+                k: sum(int(d.get("stored_asset_counts", {}).get(k, 0)) for d in summary["documents"])
+                for k in ("tables", "equations", "figures")
+            }
+        summary["assets_published_to_chatbot_store"] = bool(publish_assets)
         summary["source_integrity"] = [{"source_filename": r["source_filename"], "document_id": r["document_id"],
                                         "sha256": r["sha256"], "page_count": r["page_count"]} for r in records]
         summary["profile"] = "comprehensive"
@@ -379,6 +396,9 @@ def _run_audit(audit_id: str, records: list[dict], output_dir: Path, config: Eng
                         "candidate_counts": summary.get("total_candidates", {}),
                         "review_queue_counts": summary.get("manual_review_queue", {}),
                         "persisted_review_merge": summary.get("persisted_review_merge", {}),
+                        "published_asset_counts": summary.get("published_asset_counts", {}),
+                        "stored_asset_counts": summary.get("stored_asset_counts", {}),
+                        "assets_published_to_chatbot_store": bool(publish_assets),
                         "elapsed_seconds": summary["elapsed_seconds"], "summary_file": str(output_dir / "collection-quality-summary.json"),
                         "finished_at": _now(), "updated_at": _now()})
             _write_json(output_dir / "job-status.json", _summary_from_job(job))
@@ -390,8 +410,9 @@ def _run_audit(audit_id: str, records: list[dict], output_dir: Path, config: Eng
             _write_json(output_dir / "job-status.json", _summary_from_job(job))
 
 
-def install_quality_routes(app, upload_dir: Path, result_dir: Path, legacy_ocr_enabled: bool = False) -> None:
-    """Attach QA endpoints to the existing FastAPI app; idempotent per process."""
+def install_quality_routes(app, upload_dir: Path, result_dir: Path, legacy_ocr_enabled: bool = False,
+                           asset_publisher=None) -> None:
+    """Attach collection-wide QA and optional asset-publication routes."""
     if getattr(app.state, "quality_v242_installed", False):
         return
     router = APIRouter()
@@ -406,6 +427,8 @@ def install_quality_routes(app, upload_dir: Path, result_dir: Path, legacy_ocr_e
             "ok": True,
             "quality_engine_version": "2.4.2",
             "mode": "shadow_quality_audit",
+            "publish_assets_supported": callable(asset_publisher),
+            "legacy_extraction_ocr_enabled": bool(legacy_ocr_enabled),
             "ocr_available": bool(available),
             "ocr_detail": detail if not available else None,
             "geometry_engine": "OpenCV" if __import__("app.quality_engine", fromlist=["cv2"]).cv2 is not None else "unavailable",
@@ -443,6 +466,11 @@ def install_quality_routes(app, upload_dir: Path, result_dir: Path, legacy_ocr_e
         ocr_mode = str(payload.get("ocr_mode") or "auto").lower()
         if ocr_mode not in ("auto", "on", "off"):
             raise HTTPException(400, "ocr_mode must be auto, on or off.")
+        publish_assets = payload.get("publish_assets", False)
+        if not isinstance(publish_assets, bool):
+            raise HTTPException(400, "publish_assets must be a boolean.")
+        if publish_assets and not callable(asset_publisher):
+            raise HTTPException(503, "This service build does not expose the compatible asset publisher.")
         tesseract_cmd = str(payload.get("tesseract_cmd") or os.getenv("TESSERACT_CMD") or "").strip() or None
         available, tess_info = _tesseract_available(tesseract_cmd)
         if ocr_mode == "on" and not available:
@@ -453,7 +481,8 @@ def install_quality_routes(app, upload_dir: Path, result_dir: Path, legacy_ocr_e
         output_dir = root_out / audit_id
         now = _now()
         job = {"audit_id":audit_id,"quality_engine_version":"2.4.2","status":"queued","profile":profile,"ocr_mode":ocr_mode,
-               "ocr_enabled":ocr_enabled,"tesseract":tess_info if available else None,
+               "ocr_enabled":ocr_enabled,"publish_assets":publish_assets,"assets_published_to_chatbot_store":False,
+               "tesseract":tess_info if available else None,
                "expected_filenames":[r["source_filename"] for r in records],
                "total_documents":len(records),"completed_documents":0,"total_pages":sum(r["page_count"] for r in records),
                "completed_pages":0,"current_document":None,"current_pdf_page":None,"current_stage":"queued",
@@ -461,7 +490,8 @@ def install_quality_routes(app, upload_dir: Path, result_dir: Path, legacy_ocr_e
                "output_directory":str(output_dir),"created_at":now,"updated_at":now}
         with _LOCK:
             _JOBS[audit_id] = job
-        _POOL.submit(_run_audit,audit_id,records,output_dir,cfg,result_dir)
+        _POOL.submit(_run_audit,audit_id,records,output_dir,cfg,result_dir,
+                     publish_assets=publish_assets,asset_publisher=asset_publisher)
         return _summary_from_job(job)
 
     @router.get("/quality-audits/{audit_id}")

@@ -6,6 +6,7 @@ import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import "./App.css";
 import { prepareMathMarkdown } from "./math-markdown.js";
+import AssetGallery from "./components/AssetGallery.jsx";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 const PDF_API_URL = import.meta.env.VITE_PDF_API_URL || "http://localhost:8100";
@@ -232,7 +233,7 @@ function App() {
   const inputRef = useRef(null);
   const conversationHistory = useMemo(
     () => messages.filter((m) => m.role === "user" || m.role === "bot").slice(-12)
-      .map((m) => ({ role: m.role === "bot" ? "assistant" : "user", content: m.text })),
+      .map((m) => ({ role: m.role === "bot" ? "assistant" : "user", content: String(m.text || "").replace(/\s+/g, " ").trim().slice(0, 700) })),
     [messages]
   );
 
@@ -269,6 +270,7 @@ function App() {
         sources: Array.isArray(data.sources) ? data.sources : [],
         followUps: Array.isArray(data.followUps) ? data.followUps : Array.isArray(data.suggestions) ? data.suggestions : [],
         meta: data.meta || null,
+        assets: Array.isArray(data.assets) ? data.assets : [],
       }]);
     } catch (error) {
       setMessages((current) => [...current, {
@@ -325,6 +327,7 @@ function App() {
                     ? <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>{prepareMathMarkdown(message.text)}</ReactMarkdown>
                     : message.text}
                 </div>
+                {message.role === "bot" && Array.isArray(message.assets) && message.assets.length > 0 && <AssetGallery assets={message.assets} apiBase={API_URL} />}
                 <SourceList sources={message.sources} />
                 {message.role === "bot" && <FollowUpChips items={message.followUps} onChoose={sendMessage} />}
                 <span className="timestamp">{message.time}</span>

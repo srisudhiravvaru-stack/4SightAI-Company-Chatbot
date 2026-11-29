@@ -1,4 +1,5 @@
 import { buildMetadataWhere, getCollectionRows, getSourcePassages } from "../chroma-store.js";
+import { createAssetCatalog } from "../assets/asset-catalog.js"; // 4SIGHT-ASSET-INTEGRATION
 const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 const clampInt = (value, fallback, min = 1, max = 20) => {
   const number = Number(value);
@@ -18,84 +19,7 @@ const HUMAN_VERIFIED_REVIEW_STATES = new Set([
   "visually_verified",
 ]);
 
-function annotateExtractionCandidate(candidate, kind, sourceFile) {
-  const item = candidate && typeof candidate === "object" && !Array.isArray(candidate)
-    ? { ...candidate }
-    : { text: String(candidate ?? "") };
-  const review = item.visual_verification && typeof item.visual_verification === "object"
-    ? item.visual_verification
-    : {};
-  const reviewStates = [
-    review.status,
-    item.verification_status,
-    item.table_structure_verification_status,
-    item.status,
-  ].filter((value) => typeof value === "string");
-  const reviewedOriginalPage = review.page_image_reviewed === true;
-  const verifiedState = reviewStates.some((state) => HUMAN_VERIFIED_REVIEW_STATES.has(state));
-  const rejected = reviewStates.some((state) => /reject|invalid|incorrect|discard/i.test(state));
-  const humanVerified = reviewedOriginalPage && verifiedState && !rejected;
-  const page = item.pdf_page_number ?? item.page ??
-    (Number.isInteger(item.page_index) ? item.page_index + 1 : null);
-
-  return {
-    ...item,
-    sourceFile,
-    ...(page !== null && page !== undefined ? { pdf_page_number: page, physicalPdfPage: page } : {}),
-    candidateKind: kind,
-    humanVerified,
-    evidenceEligible: humanVerified,
-    verificationStatus: humanVerified ? "human_verified_from_source_page" : "machine_candidate_unverified",
-    evidenceNote: humanVerified
-      ? "The original source page was explicitly reviewed and this asset has a recognized verified review state."
-      : "Machine-extracted candidate only. The original PDF page/crop has not been explicitly confirmed; do not present as established scientific evidence.",
-  };
-}
-
-function annotateExtractionResponse(data, kind, sourceFile, requestedLimit = 30) {
-  const source = data && typeof data === "object" && !Array.isArray(data) ? data : {};
-  const listKey = Array.isArray(data)
-    ? null
-    : [kind, "items", "candidates"].find((key) => Array.isArray(source[key]));
-  const rawRows = Array.isArray(data) ? data : listKey ? source[listKey] : [];
-  const annotatedRows = rawRows.map((item) => {
-    const annotated = annotateExtractionCandidate(item, kind, sourceFile);
-    const page = annotated.pdf_page_number ?? annotated.page ?? null;
-    if (kind === "equations") {
-      return {
-        ...annotated,
-        equationText: annotated.raw_text ?? annotated.equationText ?? annotated.text ?? "",
-        equationLabel: annotated.equation_number ?? annotated.equationLabel ?? null,
-        ...(page !== null ? { page } : {}),
-      };
-    }
-    return {
-      ...annotated,
-      ...(page !== null ? { page } : {}),
-    };
-  });
-
-  const limit = clampInt(requestedLimit, 30, 1, 100);
-  const returnedRows = annotatedRows.slice(0, limit);
-  const humanVerifiedCount = annotatedRows.filter((item) => item.humanVerified).length;
-
-  // The PDF service's persisted cache uses {items:[...]}, while its synchronous
-  // extraction routes use {equations:[...]}, {tables:[...]} or {figures:[...]}.
-  // Publish a consistent kind-specific array for the LLM and retain `items`
-  // for callers that used the persisted-asset representation.
-  return {
-    ...source,
-    sourceFile,
-    [kind]: returnedRows,
-    items: returnedRows,
-    candidate_count: annotatedRows.length,
-    returned_count: returnedRows.length,
-    human_verified_count: humanVerifiedCount,
-    unverified_candidate_count: annotatedRows.length - humanVerifiedCount,
-    extraction_source: "scientific-pdf-service",
-    evidence_policy: "Only candidates explicitly confirmed against the original source page are evidence-eligible.",
-  };
-}
+// 4SIGHT-ASSET-INTEGRATION: stored-asset annotation, de-duplication and evidence status now live in ../assets/.
 
 export function createNativeResearchTools({
   nasaCollection,
@@ -108,14 +32,21 @@ export function createNativeResearchTools({
     throw new Error("Native NASA tools require a Chroma collection and retrieval function.");
   }
   const nasa = nasaCollection;
+  // 4SIGHT-ASSET-INTEGRATION: stored extraction assets, de-duplicated, never re-extracted.
+  const assetCatalog = createAssetCatalog({
+    pdfServiceUrl,
+    listPapers: async () => (await papers()).map(({ sourceFile, title, year }) => ({ sourceFile, title, year })),
+    log,
+  });
   const specs = [
     ["searchNasaByFilters", "Search the locally indexed NASA research papers using ChromaDB semantic retrieval. Use sourceFile as a STRICT exact metadata filter whenever the user names a PDF; do not put the filename only in query. Use query for the topic or question to rank passages within that paper. Publication-year and category filters are also applied before semantic ranking.", { query: "string", sourceFile: "string", yearFrom: "integer", yearTo: "integer", category: "string", limit: "integer" }, ["query"]],
     ["getNasaPaperMetadata", "Get metadata and indexed page coverage for an exact NASA source filename.", { sourceFile: "string" }, ["sourceFile"]],
     ["findRelatedNasaPapers", "Find related NASA papers using semantic similarity to a query or exact paper filename.", { query: "string", sourceFile: "string", limit: "integer" }, []],
     ["downloadNasaPaper", "Return the NASA NTRS record and PDF URL candidate for a known NASA source filename.", { sourceFile: "string" }, ["sourceFile"]],
-    ["extractResearchEquations", "Retrieve equation candidates from the PDF extraction service when available; otherwise return clearly labelled indexed-text candidates.", { sourceFile: "string", pageStart: "integer", pageEnd: "integer", limit: "integer" }, ["sourceFile"]],
-    ["extractResearchTables", "Retrieve structured PDF table candidates with row/cell provenance when available; otherwise return only unstructured caption candidates.", { sourceFile: "string", pageStart: "integer", pageEnd: "integer", limit: "integer" }, ["sourceFile"]],
-    ["extractResearchFigures", "Retrieve PDF figure-caption and visual-region candidates with page provenance when available.", { sourceFile: "string", pageStart: "integer", pageEnd: "integer", limit: "integer" }, ["sourceFile"]],
+    ["extractResearchEquations", "Return the COMPLETE de-duplicated equation collection already stored for one exact paper (every candidate, with PDF page references and an explicit verified/unverified status). Never re-runs extraction.", { sourceFile: "string", pageStart: "integer", pageEnd: "integer", evidence: "string", offset: "integer", limit: "integer" }, ["sourceFile"]],
+    ["extractResearchTables", "Return the COMPLETE de-duplicated table collection already stored for one exact paper (structured rows where recovered, PDF page references, explicit verified/unverified status). Never re-runs extraction.", { sourceFile: "string", pageStart: "integer", pageEnd: "integer", evidence: "string", offset: "integer", limit: "integer" }, ["sourceFile"]],
+    ["extractResearchFigures", "Return the COMPLETE de-duplicated figure collection already stored for one exact paper (captions, PDF page references, original-PDF image links, explicit verified/unverified status). Never re-runs extraction.", { sourceFile: "string", pageStart: "integer", pageEnd: "integer", evidence: "string", offset: "integer", limit: "integer" }, ["sourceFile"]],
+    ["listResearchAssets", "Return the COMPLETE de-duplicated stored collection of equations, tables or figures for the whole indexed collection or for selected papers, each with its original PDF page reference, original-PDF image links and an explicit verified/unverified evidence status. Use for ANY request to list, show or extract ALL equations, tables or figures. Omit limit to receive everything. Never re-runs extraction.", { kind: "string", sourceFiles: "array", paperTitles: "array", years: "array", sourceFile: "string", pageStart: "integer", pageEnd: "integer", label: "string", evidence: "string", offset: "integer", limit: "integer" }, ["kind"]],
     ["compareNasaPapers", "Compare two or more exact indexed NASA papers using source passages from every selected paper.", { sourceFiles: "array", allIndexed: "boolean", perPaperLimit: "integer" }, []],
     ["analyzePressureOscillations", "Analyze uniformly sampled pressure data using RMS, peak-to-peak and a single-sided FFT.", { samples: "array", sampleRateHz: "number" }, ["samples", "sampleRateHz"]],
     ["calculateAcousticModes", "Calculate idealized longitudinal and first radial-family acoustic frequencies for a cylindrical chamber.", { chamberLengthM: "number", chamberRadiusM: "number", soundSpeedMps: "number", maxMode: "integer" }, ["chamberLengthM", "chamberRadiusM", "soundSpeedMps"]],
@@ -130,7 +61,7 @@ export function createNativeResearchTools({
       type: "object",
       properties: Object.fromEntries(Object.entries(properties).map(([key, type]) => [
         key,
-        { type, ...(key === "sourceFiles" ? { items: { type: "string" } } : {}) },
+        { type, ...(key === "sourceFiles" || key === "paperTitles" ? { items: { type: "string" } } : key === "years" ? { items: { type: "number" } } : {}) },
       ])),
       required,
     },
@@ -182,167 +113,7 @@ export function createNativeResearchTools({
 
   const result = (data) => JSON.stringify(data, null, 2);
 
-  async function pdfAssets(sourceFile, kind, pageStart, pageEnd) {
-    const base = String(pdfServiceUrl || "").replace(/\/+$/, "");
-    if (!base) return { available: false, reason: "PDF_SERVICE_URL is not configured." };
-
-    const requestJson = async (url, options = {}, timeoutMs = 10000) => {
-      const response = await fetch(url, {
-        ...options,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      let body = null;
-      const contentType = response.headers.get("content-type") || "";
-      if (contentType.includes("application/json")) {
-        try { body = await response.json(); } catch { body = null; }
-      } else {
-        const textBody = await response.text().catch(() => "");
-        body = textBody ? { detail: textBody.slice(0, 1000) } : null;
-      }
-      return { response, body };
-    };
-
-    try {
-      const lookup = await requestJson(
-        `${base}/documents/by-filename/${encodeURIComponent(sourceFile)}`,
-        {},
-        10000,
-      );
-      if (lookup.response.status === 404) {
-        return { available: false, reason: "PDF is not registered in the local PDF extraction service." };
-      }
-      if (!lookup.response.ok) {
-        return { available: false, reason: `PDF service lookup returned HTTP ${lookup.response.status}.` };
-      }
-
-      const metadata = lookup.body || {};
-      const documentId = metadata.document_id;
-      if (!/^[a-f0-9]{64}$/.test(String(documentId || ""))) {
-        return { available: false, reason: "PDF service returned an invalid document identity." };
-      }
-
-      const query = new URLSearchParams();
-      if (Number.isInteger(pageStart) && Number.isInteger(pageEnd) && pageEnd > pageStart) {
-        query.set("page_start", String(pageStart));
-        query.set("page_end", String(pageEnd));
-      } else if (Number.isInteger(pageStart)) {
-        query.set("page_index", String(Math.max(0, pageStart - 1)));
-      }
-
-      // A requested page/range uses the synchronous page-scoped endpoint.
-      if (Number.isInteger(pageStart)) {
-        const response = await requestJson(
-          `${base}/documents/${documentId}/${kind}?${query}`,
-          {},
-          60000,
-        );
-        if (!response.response.ok) {
-          return { available: false, reason: `PDF asset extraction returned HTTP ${response.response.status}.` };
-        }
-        return { available: true, data: response.body, documentId, source: "page-scoped-extraction" };
-      }
-
-      const assetsUrl = `${base}/documents/${documentId}/assets?kind=${encodeURIComponent(kind)}`;
-      const cached = await requestJson(assetsUrl, {}, 15000);
-      if (cached.response.ok) {
-        return { available: true, data: cached.body, documentId, source: "persisted-assets" };
-      }
-      if (cached.response.status !== 404) {
-        return { available: false, reason: `PDF asset lookup returned HTTP ${cached.response.status}.` };
-      }
-
-      // No persisted assets: start or reuse the service's asynchronous full
-      // extraction job, then poll its documented job endpoint before reporting
-      // an empty result. POST /extract returns the active job when one exists.
-      const started = await requestJson(
-        `${base}/documents/${documentId}/extract`,
-        { method: "POST" },
-        15000,
-      );
-      if (!(started.response.ok || started.response.status === 202)) {
-        return { available: false, reason: `PDF extraction could not be started (HTTP ${started.response.status}).` };
-      }
-
-      let job = started.body || {};
-      const jobId = job.job_id;
-      if (!jobId) {
-        return {
-          available: false,
-          pending: true,
-          job,
-          documentId,
-          reason: "The PDF service accepted the extraction request but did not return a job ID.",
-        };
-      }
-
-      const deadline = Date.now() + 60000;
-      while (Date.now() < deadline) {
-        const statusResult = await requestJson(
-          `${base}/extraction-jobs/${encodeURIComponent(jobId)}`,
-          {},
-          10000,
-        );
-
-        if (statusResult.response.status === 404) {
-          return {
-            available: false,
-            pending: true,
-            job,
-            documentId,
-            reason: "The extraction job is no longer visible to this PDF service process.",
-          };
-        }
-        if (!statusResult.response.ok || !statusResult.body) {
-          return {
-            available: false,
-            pending: true,
-            job,
-            documentId,
-            reason: `Could not read PDF extraction job status (HTTP ${statusResult.response.status}).`,
-          };
-        }
-
-        job = statusResult.body;
-        if (job.status === "completed") {
-          const completedAssets = await requestJson(assetsUrl, {}, 15000);
-          if (!completedAssets.response.ok) {
-            return {
-              available: false,
-              reason: `Extraction completed, but the persisted ${kind} assets could not be retrieved (HTTP ${completedAssets.response.status}).`,
-              documentId,
-              job,
-            };
-          }
-          return {
-            available: true,
-            data: completedAssets.body,
-            documentId,
-            source: "completed-extraction-job",
-            job,
-          };
-        }
-        if (job.status === "failed") {
-          return {
-            available: false,
-            reason: `PDF extraction job failed: ${job.error || job.message || "No error detail supplied."}`,
-            documentId,
-            job,
-          };
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-      }
-
-      return {
-        available: false,
-        pending: true,
-        job,
-        documentId,
-        reason: "PDF extraction is still running after 60 seconds. Retry the same request to retrieve the completed assets.",
-      };
-    } catch (error) {
-      return { available: false, reason: `PDF extraction service unavailable: ${error.message}` };
-    }
-  }
+  // 4SIGHT-ASSET-INTEGRATION: the former pdfAssets() started/re-ran extraction from chat; stored assets are read via assetCatalog instead.
 
   async function textCandidates(sourceFile, kind, pageStart, pageEnd, limit) {
     const rows = await passages(sourceFile, pageStart, pageEnd, clampInt(limit, 30, 1, 40));
@@ -486,50 +257,47 @@ export function createNativeResearchTools({
       }
       case "extractResearchEquations":
       case "extractResearchTables":
-      case "extractResearchFigures": {
-        const sourceFile = clean(args.sourceFile);
-        if (!/^\d{11}\.pdf$/i.test(sourceFile)) throw new Error("Extraction requires an exact 11-digit NASA PDF filename.");
-        const kind = name === "extractResearchEquations" ? "equations" : name === "extractResearchTables" ? "tables" : "figures";
+      case "extractResearchFigures":
+      case "listResearchAssets": {
+        // 4SIGHT-ASSET-INTEGRATION
+        // Reads the extraction results ALREADY stored by the PDF service: de-duplicated, with
+        // source-page references and strict evidence status. It never starts or re-runs extraction.
+        const kind = name === "listResearchAssets"
+          ? clean(args.kind).toLowerCase()
+          : name === "extractResearchEquations" ? "equations" : name === "extractResearchTables" ? "tables" : "figures";
+        if (!["equations", "tables", "figures"].includes(kind)) throw new Error("kind must be equations, tables or figures.");
+        const strings = (value) => (Array.isArray(value) ? value.map(clean).filter(Boolean) : []);
+        const sourceFiles = [...new Set([...strings(args.sourceFiles), ...(clean(args.sourceFile) ? [clean(args.sourceFile)] : [])])];
+        if (name !== "listResearchAssets" && sourceFiles.length !== 1) throw new Error("Extraction requires one exact 11-digit NASA PDF filename; use listResearchAssets for several papers.");
+        if (sourceFiles.some((file) => !/^\d{11}\.pdf$/i.test(file))) throw new Error("Source files must be exact 11-digit NASA PDF filenames.");
         const from = Number.isInteger(args.pageStart) ? args.pageStart : undefined;
         const to = Number.isInteger(args.pageEnd) ? args.pageEnd : from;
-        const pdfResult = await pdfAssets(sourceFile, kind, from, to);
-        if (pdfResult.available) {
-          const annotated = annotateExtractionResponse(pdfResult.data, kind, sourceFile, args.limit);
-          if (Array.isArray(annotated)) {
-            return result({
-              sourceFile,
-              [kind]: annotated,
-              candidate_count: annotated.length,
-              human_verified_count: annotated.filter((item) => item.humanVerified).length,
-              unverified_candidate_count: annotated.filter((item) => !item.humanVerified).length,
-              extraction_source: "scientific-pdf-service",
-              evidence_policy: "Only candidates explicitly confirmed against the original source page are evidence-eligible.",
-            });
-          }
-          return result({
-            sourceFile,
-            ...annotated,
-            document_id: pdfResult.documentId,
-            extraction_source: "scientific-pdf-service",
-            evidence_policy: "Only candidates explicitly confirmed against the original source page are evidence-eligible.",
-          });
-        }
-        if (pdfResult.pending) {
-          return result({
-            sourceFile,
-            status: "extraction_in_progress",
-            job: pdfResult.job,
-            message: pdfResult.reason || "Structured PDF extraction is still running. Retry this request after the job completes; no empty-result conclusion has been made.",
-          });
-        }
-        const candidates = await textCandidates(sourceFile, kind, from, to, args.limit);
-        return result({
-          sourceFile,
-          status: "pdf_service_unavailable_or_source_not_registered",
-          candidates,
-          warning: `Only indexed text candidates are available. ${pdfResult.reason || "Register the original PDF in the PDF extraction workspace."}`,
-          extraction_source: "chroma-indexed-text-only",
+        const evidence = ["verified", "unverified"].includes(clean(args.evidence).toLowerCase()) ? clean(args.evidence).toLowerCase() : "all";
+        const stored = await assetCatalog.query({
+          kind,
+          sourceFiles,
+          paperTitles: strings(args.paperTitles),
+          years: Array.isArray(args.years) ? args.years.filter(Number.isInteger) : [],
+          pageStart: from,
+          pageEnd: to,
+          label: clean(args.label) || undefined,
+          evidence,
+          offset: Number.isInteger(args.offset) ? args.offset : undefined,
+          limit: Number.isInteger(args.limit) && args.limit > 0 ? args.limit : undefined,
         });
+        // One paper whose stored assets cannot be read at all: keep the clearly-labelled indexed-text fallback.
+        if (sourceFiles.length === 1 && stored.counts.distinctAssets === 0 && stored.unavailable.length) {
+          const candidates = await textCandidates(sourceFiles[0], kind, from, to, args.limit);
+          return result({
+            sourceFile: sourceFiles[0],
+            kind,
+            status: "pdf_service_unavailable_or_source_not_registered",
+            candidates,
+            warning: `Only indexed text candidates are available. ${stored.unavailable[0].reason}`,
+            extraction_source: "chroma-indexed-text-only",
+          });
+        }
+        return JSON.stringify(stored);
       }
       case "compareNasaPapers": {
         let sourceFiles = Array.isArray(args.sourceFiles)
@@ -623,5 +391,5 @@ export function createNativeResearchTools({
     }
   }
 
-  return { list, call: async (name, args) => call(name, args) };
+  return { list, call: async (name, args) => call(name, args), assetCatalog };
 }

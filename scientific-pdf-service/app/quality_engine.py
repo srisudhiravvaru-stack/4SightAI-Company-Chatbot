@@ -484,6 +484,51 @@ def _native_text_suspect(text: str) -> tuple[bool, list[str]]:
     return bool(reasons), reasons
 
 
+def _native_math_ocr_needed(text: str) -> bool:
+    """Identify equation-like native text lines that merit a visual OCR alternative.
+
+    This is a selective trigger, not a claim that Tesseract understands mathematics.
+    OCR output is retained as a separate, unverified candidate and never replaces
+    the native PDF text automatically.
+    """
+    for raw_line in str(text or "").splitlines():
+        line = _normalise(raw_line)
+        if not line or len(line) > 240 or not MATH_RE.search(line):
+            continue
+        if re.match(r"(?i)^(?:figure|fig\.?|table)\s+", line):
+            continue
+        # Hyphens are deliberately excluded: technical prose contains many
+        # hyphenated terms and must not trigger an expensive page OCR pass.
+        operators = len(re.findall(r"[=+*/^_∫∑√≤≥±×÷∂∆∇]", line))
+        has_trailing_operator = bool(re.search(r"[=+*/^]\s*$", line))
+        signed_equality = bool(re.search(r"=\s*[-+−]", line))
+        if operators >= 2 or has_trailing_operator or signed_equality:
+            return True
+    return False
+
+
+def _has_large_embedded_visual(page: fitz.Page, minimum_area_ratio: float = 0.055,
+                               maximum_page_area_ratio: float = 0.65) -> bool:
+    """Detect substantial in-page raster visuals, excluding full-page scan backgrounds."""
+    try:
+        page_area = max(1.0, float(page.rect.width) * float(page.rect.height))
+        seen = set()
+        for image in page.get_images(full=True):
+            xref = int(image[0])
+            if xref in seen:
+                continue
+            seen.add(xref)
+            for rect in page.get_image_rects(xref):
+                area_ratio = (float(rect.width) * float(rect.height)) / page_area
+                if (minimum_area_ratio <= area_ratio <= maximum_page_area_ratio
+                        and rect.width >= page.rect.width * 0.12
+                        and rect.height >= page.rect.height * 0.08):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _score_caption_region(page: fitz.Page, caption_bbox: list[float], region: dict) -> dict:
     """Score caption-to-visual geometry. This is a ranking score, not a correctness probability."""
     cb, rb = fitz.Rect(caption_bbox), fitz.Rect(region["bbox"])
@@ -2043,7 +2088,9 @@ def analyze_document(
             chars=len(text.strip())
             native_words=_native_words(page)
             native_suspect,native_suspect_reasons=_native_text_suspect(text)
-            need_ocr=(chars<config.low_text_chars) or native_suspect
+            math_ocr_candidate = bool(config.ocr_enabled and _native_math_ocr_needed(text))
+            image_ocr_candidate = bool(config.ocr_enabled and _has_large_embedded_visual(page))
+            need_ocr=(chars<config.low_text_chars) or native_suspect or math_ocr_candidate or image_ocr_candidate
             ocr={"status":"not_needed","text":"","word_count":0,"mean_confidence":None}
             if need_ocr:
                 ocr=_ocr_page(page,config)
@@ -2055,6 +2102,14 @@ def analyze_document(
                 page_state="blank_or_near_blank"
             elif (chars<config.low_text_chars or native_suspect) and ocr_is_usable:
                 page_state="ocr_recovered_candidate"
+            elif math_ocr_candidate and ocr_is_usable:
+                page_state="native_text_with_math_ocr_alternative"
+            elif image_ocr_candidate and ocr_is_usable:
+                page_state="native_text_with_visual_ocr_alternative"
+            elif math_ocr_candidate:
+                page_state="native_text_math_ocr_unresolved"
+            elif image_ocr_candidate:
+                page_state="native_text_visual_ocr_unresolved"
             elif chars<config.low_text_chars:
                 page_state="low_text_unresolved"
             elif native_suspect:
@@ -2064,21 +2119,31 @@ def analyze_document(
             ocr_text=ocr.get("text","") if ocr_is_usable else ""
             prefer_ocr_text=bool(ocr_is_usable and (chars<config.low_text_chars or native_suspect))
             caption_source_text=ocr_text if prefer_ocr_text else text
-            table_caps=_caption_matches(
-                caption_source_text, TABLE_CAPTION_RE,
-                page=page if not prefer_ocr_text else None,
-                ocr_words=ocr.get("words") if prefer_ocr_text else None,
-            )
-            figure_caps=_caption_matches(
-                caption_source_text, FIGURE_CAPTION_RE,
-                page=page if not prefer_ocr_text else None,
-                ocr_words=ocr.get("words") if prefer_ocr_text else None,
-            )
+            ocr_words_for_captions = ocr.get("words") if ocr_is_usable else None
+            if prefer_ocr_text:
+                table_caps = _caption_matches(caption_source_text, TABLE_CAPTION_RE, page=None,
+                                              ocr_words=ocr_words_for_captions)
+                figure_caps = _caption_matches(caption_source_text, FIGURE_CAPTION_RE, page=None,
+                                               ocr_words=ocr_words_for_captions)
+                table_caps_from_ocr = bool(table_caps)
+            else:
+                table_caps = _caption_matches(text, TABLE_CAPTION_RE, page=page)
+                figure_caps = _caption_matches(text, FIGURE_CAPTION_RE, page=page)
+                table_caps_from_ocr = False
+                # If captions are embedded in a raster figure/table, native text may
+                # be otherwise healthy. Use OCR only as a fallback when no native
+                # caption of that kind was found; do not duplicate a native caption.
+                if not table_caps and ocr_words_for_captions:
+                    table_caps = _caption_matches("", TABLE_CAPTION_RE, page=None, ocr_words=ocr_words_for_captions)
+                    table_caps_from_ocr = bool(table_caps)
+                if not figure_caps and ocr_words_for_captions:
+                    figure_caps = _caption_matches("", FIGURE_CAPTION_RE, page=None, ocr_words=ocr_words_for_captions)
             vector_grid_hint = config.uncaptioned_geometry_scan and _has_vector_grid_hint(page)
             scan_grid = bool(table_caps) or chars < config.low_text_chars or vector_grid_hint
             grid=_grid_geometry(page,config.render_dpi) if scan_grid else {"status":"not_scanned","bbox":None,"vertical_rules":[],"horizontal_rules":[]}
             ocr_words=_ocr_words_as_points(ocr,page,config.ocr_dpi) if ocr.get("words") else []
-            words=(ocr_words if prefer_ocr_text and ocr_words else native_words if len(native_words)>=20 else ocr_words)
+            words=(ocr_words if (prefer_ocr_text or table_caps_from_ocr or image_ocr_candidate) and ocr_words
+                   else native_words if len(native_words)>=20 else ocr_words)
             grid_table=_assign_words_to_grid(words,grid,page,config.render_dpi) if grid.get("status")=="grid_candidate" else None
             # Run PDF table engines on caption pages, grid hints, or a recovered low-text page;
             # avoid text-layout scans on ordinary prose pages.
@@ -2221,7 +2286,7 @@ def analyze_document(
                 excluded_boxes=[t.get("bbox") for t in page_table_ids if t.get("bbox")] +
                                [b for b in figure_exclusions if b]
             )
-            if ocr_words and (chars < config.low_text_chars or native_suspect):
+            if ocr_words and (chars < config.low_text_chars or native_suspect or math_ocr_candidate):
                 native_keys={(_normalise(x.get("raw_text","")).lower(),tuple(round(v,0) for v in (x.get("bbox") or []))) for x in page_equations}
                 for candidate in _detect_ocr_equations(ocr,page,config.ocr_dpi,doc_id,source_name,page_no,printed):
                     # Keep OCR alternatives as separate candidates; no attempt to overwrite native text.
@@ -2232,13 +2297,18 @@ def analyze_document(
             page_has_candidate = any(x.get("pdf_page_number")==page_no for x in tables[-3:]) or \
                                  any(x.get("pdf_page_number")==page_no for x in equations[-12:]) or \
                                  any(x.get("pdf_page_number")==page_no for x in figures[-8:])
-            if not page_has_candidate and page_state in ("ocr_recovered_candidate","low_text_unresolved","native_text_corrupt_unresolved"):
+            if not page_has_candidate and page_state in (
+                "ocr_recovered_candidate", "low_text_unresolved", "native_text_corrupt_unresolved",
+                "native_text_math_ocr_unresolved", "native_text_visual_ocr_unresolved",
+            ):
                 no_candidate_pages.append(page_no)
             page_rows.append({
                 "pdf_page_number":page_no,"printed_page_number":printed,
                 "native_text_chars":chars,"native_word_count":len(native_words),
                 "page_state":page_state,"native_text_suspect":native_suspect,
                 "native_text_suspect_reasons":native_suspect_reasons,
+                "math_ocr_triggered":bool(math_ocr_candidate and config.ocr_enabled),
+                "visual_ocr_triggered":bool(image_ocr_candidate and config.ocr_enabled),
                 "text_source":"tesseract_ocr" if prefer_ocr_text else "native_pdf_text",
                 "ocr_trigger_reason":"low_native_text" if chars<config.low_text_chars else "native_text_corruption" if native_suspect else None,
                 "ocr_status":ocr.get("status"),"ocr_tesseract_version":ocr.get("tesseract_version"),
@@ -2328,6 +2398,7 @@ def analyze_document(
             "No machine candidate is marked human-verified; heuristic confidence is a queue-priority score, not a correctness probability.",
             "OCR is selective: low-resolution blank prefilter first, then high-resolution Tesseract on low-text or corruption-flagged native-text pages with visible ink.",
             "OCR equations and captions are lower-confidence alternatives; no missing math symbols or LaTeX is synthesized.",
+            "OCR is triggered selectively for low-text/corrupt pages, equation-like native text layouts, and pages with large embedded raster visuals.",
             "Uncaptioned vector/raster table and figure regions are retained as low-confidence review candidates when detectable.",
             "Multi-page tables are linked only across contiguous pages with continuation cues; page matrices are not concatenated automatically.",
         ]
